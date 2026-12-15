@@ -1,0 +1,350 @@
+using System;
+using System.Collections.Generic;
+using SinMod.Api;
+using AmeRuntime;
+using AmeRuntime.Patches;
+using System.Threading;
+
+namespace AmeRuntime
+{
+    internal static class AmeLog
+    {
+        internal static int Errors;
+        internal static void Warn(string text, Exception error) { ++Errors; }
+    }
+}
+
+static class RuntimeChecks
+{
+    private static int _checks;
+    private static void Check(bool ok, string what)
+    {
+        if (!ok) throw new Exception(what);
+        ++_checks;
+    }
+
+    private sealed class Lease : IDisposable
+    {
+        private readonly Action _close;
+        internal Lease(Action close) { _close = close; }
+        public void Dispose() => _close();
+    }
+
+    private static void Lifetime()
+    {
+        int events = 0;
+        var flow = new PageFlow((a,b) => ++events);
+        PageFlow.Page Enter(GamePhase kind)
+        {
+            object owner = new object();
+            var page = flow.Begin(owner,kind);
+            Check(flow.Show(page) && flow.Showing(owner), "enter");
+            Check(flow.Begin(owner,kind) == null && !flow.Show(page), "duplicate enter");
+            return page;
+        }
+        var entry = Enter(GamePhase.Entry);
+        var select = Enter(GamePhase.MusicSelect);
+        Check(flow.Release(entry.Owner) && flow.Showing(select.Owner), "entry overlap");
+        Check(flow.PrepareTrack(select.Owner) && !flow.PrepareTrack(select.Owner) && !flow.CanMaintain,"arm once");
+        Check(flow.Phase==GamePhase.MusicSelect && flow.Current==select,"intent is not a visible page");
+        var aborted=flow.Begin(new object(),GamePhase.TrackStart);
+        Check(flow.Release(aborted.Owner) && flow.Showing(select.Owner) && flow.CanMaintain,"cancel reopens selection");
+        Check(!flow.Show(aborted) && flow.PrepareTrack(select.Owner) && !flow.CanMaintain,"retry after failed intro");
+        var intro = Enter(GamePhase.TrackStart);
+        flow.Release(select.Owner);
+        var upcoming=intro.Song;
+        var game = Enter(GamePhase.Game);
+        flow.Release(intro.Owner);
+        var closes = new List<int>();
+        game.Own(new Lease(() => closes.Add(1)));
+        game.Own(new Lease(() => throw new Exception("lease")));
+        game.Own(new Lease(() => closes.Add(3)));
+        int retiredTrack=0,retiredSession=0;
+        Check(game.Song==upcoming && upcoming!=null,"intro to game");
+        var firstSong=game.Song;
+        var firstSession=game.Session;
+        Check(firstSong.Add(new Lease(()=>retiredTrack++)) && firstSession.Add(new Lease(()=>retiredSession++)),"joint ownership");
+        var result = Enter(GamePhase.Result);
+        Check(result.Song==firstSong && result.Session==firstSession,"result overlaps both owners");
+        result.Own(new Lease(() => closes.Add(4)));
+        var previous = game.Owner;
+        int before = events;
+        Check(!flow.CanMaintain && flow.Phase == GamePhase.Result,"result first");
+        Check(flow.Release(previous) && !flow.Release(previous) && !flow.Show(game) && flow.Find(previous) == null,"duplicate release");
+        Check(events == before && flow.Phase == GamePhase.Result && flow.CanMaintain,"no rollback");
+        Check(closes.Count==2 && closes[0]==3 && closes[1]==1 && AmeLog.Errors==1,"reverse isolation");
+        Check(flow.Begin(previous,GamePhase.Game)==null,"stale begin");
+        var pending = flow.Begin(new object(),GamePhase.Game);
+        Check(!flow.CanMaintain && flow.Phase==GamePhase.Result,"pending not visible");
+        Check(flow.Release(pending.Owner) && flow.CanMaintain && !flow.Show(pending),"start failure");
+        var early = flow.Begin(new object(),GamePhase.TrackStart);
+        var retry = Enter(GamePhase.Game);
+        Check(!flow.Show(early) && early.Closed && flow.Showing(retry.Owner),"start completed late");
+        Check(retiredTrack==0 && !firstSong.Add(new Lease(()=>retiredTrack++)),"old track retired but held");
+        Check(flow.Release(result.Owner) && closes.Count==3 && flow.Phase==GamePhase.Game,"result releases its own");
+        Check(retiredTrack==1 && retiredSession==0,"release only last holder");
+        var next = Enter(GamePhase.Game);
+        Check(flow.Release(retry.Owner) && !flow.CanMaintain && flow.Showing(next.Owner),"retry owner");
+        var nextOwner = next.Owner;
+        next.Own(new Lease(() => Enter(GamePhase.MusicSelect)));
+        Check(flow.Release(nextOwner) && flow.Phase==GamePhase.MusicSelect && flow.Live==1,"release reentrancy");
+        for (int i=0; i<20000; ++i)
+        {
+            var list = flow.Current;
+            var round = Enter(GamePhase.Game);
+            Check(flow.Release(list.Owner) && !flow.CanMaintain,"rapid changes");
+            var score = Enter(GamePhase.Result);
+            if ((i&1)==0) flow.Release(round.Owner);
+            var browse = Enter(GamePhase.MusicSelect);
+            if ((i&1)!=0) flow.Release(round.Owner);
+            flow.Release(score.Owner);
+            Check(flow.Showing(browse.Owner) && flow.CanMaintain && flow.Live==1,"bounded flow");
+        }
+        Check(flow.Track==20003 && flow.Session==1,"track and session identity");
+        flow.Release(flow.Current.Owner);
+        var user = Enter(GamePhase.Entry);
+        Check(flow.Session==2 && flow.Showing(user.Owner),"session boundary");
+        flow.Dispose();
+        flow.Dispose();
+        Check(retiredSession==1,"session release once");
+        Check(flow.Live==0 && !flow.CanMaintain && flow.Begin(new object(),GamePhase.Game)==null,"shutdown");
+        Console.WriteLine("PASS 20,000 consecutive transitions, cancellations, failures and late callbacks");
+    }
+
+    static void Pressure()
+    {
+        var cache = new ResidentImages<int,object>(100);
+        var first = new object();
+        cache.Put(1,first,60);
+        var intro = new ResidentImages<int,object>.Pins(cache);
+        var play = new ResidentImages<int,object>.Pins(cache);
+        intro.Add(1); intro.Add(1); play.Add(1);
+        for(int i=2;i<=250000;i++)
+        {
+            cache.Put(i,new object(),20);
+            if(i%3==0) cache.TryGet(i,out _);
+            cache.Trim(4);
+            Check(cache.Bytes<=100 && cache.Count<=3 && cache.Pinned==1,"bounded cache");
+        }
+        intro.Dispose(); intro.Dispose();
+        cache.SetBudget(10);
+        cache.Trim(20);
+        Check(cache.Count==1 && cache.TryGet(1,out var actual) && ReferenceEquals(actual,first),"held through play");
+        var result = new ResidentImages<int,object>.Pins(cache);
+        result.Add(1);
+        result.Add(-2);
+        play.Dispose();
+        cache.Trim(20);
+        Check(cache.Pinned==2 && cache.Bytes==60,"result lease");
+        result.Dispose(); cache.Trim(20);
+        Check(cache.Count==0 && cache.Bytes==0 && !cache.NeedsTrim,"cold after release");
+        cache.SetBudget(60);
+        cache.Put(1,new object(),20);
+        cache.Put(2,new object(),20);
+        cache.TryGet(1,out _);
+        cache.Put(3,new object(),20);
+        cache.Put(4,new object(),20);
+        Check(cache.Trim(1)==1 && cache.Contains(1) && !cache.Contains(2),"frequency counts");
+        cache.Put(1,new object(),40);
+        cache.Trim(4);
+        Check(cache.Bytes==60,"replacement accounting");
+        var old = new ManualResetEvent(false);
+        var go = new ManualResetEvent(false);
+        var ready = new ManualResetEvent(false);
+        var queue = new JacketReadAhead(key => {
+            if(key=="old"){old.Set(); go.WaitOne(2500);}
+            if(key=="new")ready.Set();
+            if(key=="failed")throw new Exception();
+            return new byte[] { 33 };
+        });
+        queue.Request(new[]{"old","stale"});
+        Check(old.WaitOne(2500),"IO started");
+        queue.Cancel();
+        queue.Request(new[]{"failed","new"});
+        go.Set();
+        Check(ready.WaitOne(2500) && SpinWait.SpinUntil(()=>queue.Take("new")!=null,2500),"IO completed");
+        Check(queue.Hits==1 && queue.Take("old")==null && queue.Take("stale")==null && queue.Take("new")==null,"IO superseded");
+        var policy = new CleanupPlan();
+        var sample = new MemorySample{Managed=1000,CommitAvailable=-1,Available=-1,VideoBudget=-1,Video=-1,Private=-1,Unity=-1,Driver=-1,WorkingSet=-1};
+        Check(policy.Decide(true,sample)==CleanupPlan.Action.Playing && !policy.Pending,"disabled");
+        Check(policy.Decide(false,sample)==CleanupPlan.Action.Run,"initial cleanup");
+        policy.Submitted();
+        policy.Retired();
+        Check(policy.Decide(false,sample)==CleanupPlan.Action.InFlight && policy.Completed==0,"in flight");
+        policy.Complete(sample); policy.Complete(sample);
+        Check(policy.Completed==1 && policy.Decide(false,sample)==CleanupPlan.Action.Reuse,"same assets");
+        policy.Retired();policy.Retired();
+        Check(policy.Decide(false,sample)==CleanupPlan.Action.Run,"retired monitors");
+        policy.Submitted();policy.Complete(sample);
+        sample.Managed+=55*MemorySample.MiB;
+        Check(policy.Decide(false,sample)==CleanupPlan.Action.Run,"managed growth");
+        sample.Managed=0;
+        sample.VideoBudget=200;sample.Video=185;
+        Check(sample.CoverBudget==24 && policy.Decide(false,sample)==CleanupPlan.Action.Run,"local video pressure");
+        sample.Video=-1;
+        Check(sample.CoverBudget==96 && !sample.Tight,"unavailable is not pressure");
+        policy.LowMemory();
+        Check(policy.Decide(false,sample)==CleanupPlan.Action.Run,"advisory pressure");
+        policy.Submitted();policy.Failed();
+        Check(policy.Decide(false,sample)==CleanupPlan.Action.Run,"recover failure");
+        // Known healthy footprint. Repeated page exits alone do not cause
+        // two full engine unloads per song. Growth and low-memory win.
+        var adaptive=new CleanupPlan();
+        var steady=new MemorySample {Managed=400*MemorySample.MiB, Unity=1500*MemorySample.MiB,
+            MonoReserved=520*MemorySample.MiB,UnityReserved=1712*MemorySample.MiB,CommitAvailable=-1,
+            Available=4600*MemorySample.MiB,Private=3200*MemorySample.MiB,Video=-1,VideoBudget=-1};
+        var headroom=new Ame.Platform.MemoryHeadroom{Physical=-1,Commit=-1};
+        Check(headroom.BeforeStart=="unknown","missing headroom");
+        headroom.Physical=1500*MemorySample.MiB;
+        Check(headroom.BeforeStart=="low-physical","low physical before play");
+        headroom.Commit=3900*MemorySample.MiB;
+        Check(headroom.BeforeStart=="low-commit","low commit before play");
+        headroom.Physical=2400*MemorySample.MiB;headroom.Commit=5000*MemorySample.MiB;
+        Check(headroom.BeforeStart=="normal","normal before play");
+        var recovery=steady;
+        recovery.CommitAvailable=2400*MemorySample.MiB;
+        Check(recovery.Prefetch(false),"speculation has headroom");
+        recovery.Available=1230*MemorySample.MiB;
+        Check(!recovery.Prefetch(false) && recovery.Prefetch(true),"transient recovery");
+        recovery.Available=2100*MemorySample.MiB;recovery.CommitAvailable=1400*MemorySample.MiB;
+        Check(!recovery.Prefetch(true),"suspend optional memory work before exhaustion");
+        recovery.CommitAvailable=5000*MemorySample.MiB;recovery.VideoBudget=1000;recovery.Video=910;
+        Check(!recovery.Prefetch(true),"local video budget takes priority");
+        adaptive.Submitted();adaptive.Complete(steady);
+        for(int i=1;i<=19;++i)
+        {
+            adaptive.Retired();
+            Check(adaptive.Decide(false,steady)==CleanupPlan.Action.Reuse,"stable page exits");
+        }
+        var growth=steady;
+        growth.Private+=344*MemorySample.MiB;
+        Check(adaptive.Decide(false,growth)==CleanupPlan.Action.Reuse,"bounded private reservation");
+        growth.Managed+=112*MemorySample.MiB;
+        Check(adaptive.Decide(false,growth)==CleanupPlan.Action.Run,"live managed limit is independent");
+        growth=steady;growth.Private+=512*MemorySample.MiB;
+        Check(adaptive.Decide(false,growth)==CleanupPlan.Action.Run,"private limit is capped");
+        growth.Available=3072*MemorySample.MiB;
+        growth.Private=steady.Private+384*MemorySample.MiB;
+        Check(adaptive.Decide(false,growth)==CleanupPlan.Action.Run,"capacity-scaled private limit");
+        growth.Private=steady.Private+160*MemorySample.MiB;growth.Available--;
+        Check(adaptive.Decide(false,growth)==CleanupPlan.Action.Run,"limited headroom");
+        growth=steady;
+        growth.CommitAvailable=1023*MemorySample.MiB;
+        Check(adaptive.Decide(false,growth)==CleanupPlan.Action.Run && adaptive.Reason==CleanupPlan.Trigger.Tight,"commit nearing limit");
+        growth=steady;
+        growth.Unity+=161*MemorySample.MiB;
+        Check(adaptive.Decide(false,growth)==CleanupPlan.Action.Run,"unity growth");
+        growth=steady;
+        growth.Available=900*MemorySample.MiB;
+        Check(adaptive.Decide(false,growth)==CleanupPlan.Action.Run,"capacity changed");
+        // Recreate a first selection on a RAM-limited machine. Mono
+        // allocates ~49 MiB transiently while the native counts are stable.
+        var split=new CleanupPlan();
+        var room=steady;
+        room.Available=1750*MemorySample.MiB;
+        room.CommitAvailable=10240*MemorySample.MiB;
+        split.Submitted();split.Complete(room);
+        var burst=room;
+        burst.Managed+=49*MemorySample.MiB;
+        Check(split.Decide(false,burst)==CleanupPlan.Action.ManagedOnly,"transient Mono allocation");
+        Check(!split.Pending && split.Completed==1 && split.Merged==1,"no fake unload");
+        split.Collected(room.Managed+7*MemorySample.MiB);
+        Check(split.Decide(false,burst)==CleanupPlan.Action.Reuse,"no double collection");
+        burst.Managed+=7*MemorySample.MiB;
+        Check(split.Decide(false,burst)==CleanupPlan.Action.ManagedOnly,"managed budget renewed");
+        var combined=burst;
+        combined.Unity+=96*MemorySample.MiB;
+        Check(split.Decide(false,combined)==CleanupPlan.Action.Run && split.Reason==CleanupPlan.Trigger.Unity,"native takes precedence");
+        combined=burst;combined.Private+=160*MemorySample.MiB;
+        Check(split.Decide(false,combined)==CleanupPlan.Action.Run && split.Reason==CleanupPlan.Trigger.Private,"private takes precedence");
+        combined=burst;combined.CommitAvailable=-1;
+        Check(split.Decide(false,combined)==CleanupPlan.Action.Run,"unknown commit conserves original");
+        combined=burst;combined.MonoReserved=-1;
+        Check(split.Decide(false,combined)==CleanupPlan.Action.Run,"unknown arena conserves original");
+        split.Collected(burst.Managed);
+        burst.Managed=room.Managed+112*MemorySample.MiB;
+        Check(split.Decide(false,burst)==CleanupPlan.Action.Run,"sustained growth measured from native baseline");
+        split.LowMemory();
+        Check(split.Decide(false,room)==CleanupPlan.Action.Run && split.Reason==CleanupPlan.Trigger.LowMemory,"fresh pressure still wins");
+        var limited=new CleanupPlan();
+        limited.Submitted(); limited.Complete(growth);
+        Check(limited.Decide(false,growth)==CleanupPlan.Action.Reuse,"pressure duplicate at completion");
+        limited.Retired();
+        Check(limited.Decide(false,growth)==CleanupPlan.Action.Reuse,"stable pressure after one release");
+        var pressure=growth;
+        pressure.Private+=32*MemorySample.MiB;
+        Check(limited.Decide(false,pressure)==CleanupPlan.Action.Run,"real private growth");
+        pressure=growth;pressure.Unity+=16*MemorySample.MiB;
+        Check(limited.Decide(false,pressure)==CleanupPlan.Action.Run,"real Unity growth");
+        pressure=growth;pressure.Managed+=16*MemorySample.MiB;
+        Check(limited.Decide(false,pressure)==CleanupPlan.Action.Run,"real live growth");
+        pressure=growth;pressure.Available=600*MemorySample.MiB;
+        Check(limited.Decide(false,pressure)==CleanupPlan.Action.Run,"free memory dropping");
+        pressure=growth;pressure.CommitAvailable=0;
+        Check(limited.Decide(false,pressure)==CleanupPlan.Action.Run,"new commit pressure");
+        pressure=growth;pressure.Private=-1;
+        Check(limited.Decide(false,pressure)==CleanupPlan.Action.Run,"unknown counters");
+        limited.Retired();
+        Check(limited.Decide(false,growth)==CleanupPlan.Action.Run,"bound pressure coalescing");
+        limited.Submitted(); limited.LowMemory();limited.Complete(growth);
+        Check(limited.Decide(false,growth)==CleanupPlan.Action.Run && limited.Reason==CleanupPlan.Trigger.LowMemory,
+            "new advisory while in flight");
+        pressure=steady;pressure.VideoBudget=1024*MemorySample.MiB;pressure.Video=920*MemorySample.MiB;
+        limited.Submitted();limited.Complete(pressure);
+        Check(limited.Decide(false,pressure)==CleanupPlan.Action.Reuse,"stable VRAM");
+        pressure.VideoBudget-=50*MemorySample.MiB;
+        Check(limited.Decide(false,pressure)==CleanupPlan.Action.Run,"shrinking video budget");
+        adaptive.Retired();
+        Check(adaptive.Decide(false,steady)==CleanupPlan.Action.Run && adaptive.Reason==CleanupPlan.Trigger.Pages,"bounded coalescing");
+        Console.WriteLine("PASS 250,000 cover loads, cancellation, leases, frequency and memory pressure");
+    }
+
+    static void Selection()
+    {
+        Check(CategoryPress.KeepLast(true,true) && CategoryPress.KeepLast(true,null),"freedom untouched");
+        Check(CategoryPress.KeepLast(false,false) && !CategoryPress.KeepLast(false,true) &&
+              !CategoryPress.KeepLast(false,null),"only skip the real connect tail");
+        var c=new CategoryPress();
+        c.Begin(0,true,true,false,true,false,false,false);
+        Check(!c.Resolve(false,1),"pending");
+        c.End();
+        c.Begin(30,true,false,true,true,true,false,false);
+        Check(!c.Resolve(false,1) && !c.Resolve(false,-1),"chord wins");
+        c.End();
+        c.Begin(80,true,false,false,false,false,false,false);
+        Check(!c.Resolve(false,1),"no stale press after chord");
+        c.End();
+        c.Begin(100,true,false,true,false,true,false,false);
+        c.Resolve(false,1); c.End();
+        c.Begin(170,true,false,false,false,false,false,false);
+        Check(!c.Resolve(false,1) && c.Resolve(false,-1) && !c.Resolve(false,-1),"delay then once");
+        c.End();
+        c.Begin(200,false,false,false,false,false,true,false);
+        Check(!c.Resolve(false,1) && c.Resolve(true,-1),"lock keeps stock input");
+        c.End();
+        c.Begin(220,true,false,false,false,false,true,false);
+        Check(c.Resolve(false,1),"touch immediate");
+        c.End();
+        c.Begin(260,true,false,true,false,false,false,false);
+        c.End();
+        c.Begin(350,true,false,false,false,false,false,false);
+        Check(!c.Resolve(false,-1),"higher priority action cancels");
+        c.End();
+        Console.WriteLine("PASS category count, shortcuts, input priority, stock controls and lock");
+    }
+
+    public static void Main()
+    {
+        Selection();
+        Lifetime();
+        Pressure();
+        var dist = new FrameDistribution();
+        for(int i=0;i<96;i++)dist.Add(16667);
+        dist.Add(25000);dist.Add(25001);dist.Add(40000);dist.Add(155000);
+        Check(dist.Count==100 && dist.Maximum==155000 && dist.Percentile(95)==16700 &&
+            dist.Percentile(99)==40000 && dist.Late==3 && dist.Longest==3,"distribution");
+        dist.Clear();
+        Check(dist.Count==0 && dist.Percentile(95)<0 && dist.Maximum==0,"clear");
+        Console.WriteLine("PASS runtime assertions " + _checks);
+    }
+}

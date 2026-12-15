@@ -1,0 +1,206 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using AmeRuntime;
+using AmeRuntime.ModHost;
+using SinMod.Api;
+using SinMod.Api.Input;
+using VisitContext = Ame.Api.IVisitContext;
+
+public static class HostChecks
+{
+    static Type host=typeof(AmePluginHost);
+    const BindingFlags Priv=BindingFlags.NonPublic | BindingFlags.Static;
+    static object Run(string method,params object[] args)
+    {
+        return host.GetMethod(method,Priv).Invoke(null,args);
+    }
+    static object Service(string name)
+    {
+        return host.GetProperty(name,Priv).GetValue(null,null);
+    }
+    static int Hidden()
+    {
+        var effects=Service("Feedback");
+        var property=effects.GetType().GetProperty("Hidden",BindingFlags.NonPublic|BindingFlags.Instance);
+        return Convert.ToInt32(property.GetValue(effects,null));
+    }
+    static object lastScreen;
+    static readonly Type Memory=host.Assembly.GetType("AmeRuntime.Patches.MemoryMaintenance",true);
+    static bool Prefetch() { return (bool)Memory.GetProperty("CanPrefetch",Priv).GetValue(null,null); }
+    static VisitContext Scope(string id)
+    {
+        var items=(System.Collections.IEnumerable)host.GetField("Loaded",Priv).GetValue(null);
+        return (VisitContext)items.Cast<Ame.Api.IPluginContext>().Single(x=>x.Id==id);
+    }
+    static void Admission(VisitContext plugin,bool expected,string point)
+    {
+        Check(Prefetch()==expected && (plugin==null || plugin.CanPrepare==expected),point);
+    }
+    static void Phase(GamePhase next,Action overlap=null)
+    {
+        var life=Service("Lifecycle");
+        const BindingFlags method=BindingFlags.Instance|BindingFlags.NonPublic;
+        var flow=life.GetType().GetProperty("Pages",method).GetValue(life,null);
+        object screen=new object();
+        var page=flow.GetType().GetMethod("Begin",method).Invoke(flow,new object[]{screen,next});
+        flow.GetType().GetMethod("Show",method).Invoke(flow,new object[]{page});
+        if(overlap!=null)overlap();
+        if(lastScreen!=null) flow.GetType().GetMethod("Release",method).Invoke(flow,new object[]{lastScreen});
+        lastScreen=screen;
+    }
+    static void Pressure(VisitContext plugin)
+    {
+        // Inject observations at the policy boundary without calling Unity.
+        var allow=Memory.GetField("_allowPrefetch",Priv);
+        allow.SetValue(null,false);
+        Admission(plugin,false,"no initial budget");
+        allow.SetValue(null,true);
+        Admission(plugin,true,"selection");
+        Memory.GetMethod("LowMemory",Priv).Invoke(null,null);
+        Admission(plugin,false,"low memory notification");
+        Memory.GetField("_pressure",Priv).SetValue(null,false);
+        var plan=Memory.GetField("Plan",Priv).GetValue(null);
+        const BindingFlags method=BindingFlags.NonPublic|BindingFlags.Instance;
+        plan.GetType().GetMethod("Submitted",method).Invoke(plan,null);
+        Admission(plugin,false,"unload pending");
+        var done=plan.GetType().GetMethod("Complete",method);
+        done.Invoke(plan,new object[]{Activator.CreateInstance(done.GetParameters()[0].ParameterType)});
+        Admission(plugin,true,"unload complete");
+        Memory.GetField("_disabled",Priv).SetValue(null,true);
+        Admission(plugin,false,"failed maintenance");
+        Memory.GetField("_disabled",Priv).SetValue(null,false);
+        Admission(plugin,true,"pressure recovered");
+    }
+    static int passed;
+    static void Check(bool value,string name)
+    {
+        if(!value) throw new Exception(name);
+        passed++;
+    }
+    static int Count(string token) {return File.ReadAllLines("trace.txt").Count(x=>x==token);}
+    static void Before(string a,string b)
+    {
+        var trace=File.ReadAllLines("trace.txt").ToList();
+        Check(trace.IndexOf(a)>=0 && trace.IndexOf(a)<trace.IndexOf(b),a+" before "+b);
+    }
+    static void Set(string id,bool state)
+    {
+        var cfg=AmeRuntimeConfig.Current.Mods;
+        var changes=new Dictionary<string,Dictionary<string,string>>(cfg,StringComparer.OrdinalIgnoreCase);
+        changes[id]=new Dictionary<string,string>{{"enable",state?"1":"0"}};
+        Run("Refresh",changes);
+    }
+    public static int Main()
+    {
+        try
+        {
+            string root=Directory.GetCurrentDirectory();
+            AmeLog.Init(root);
+            File.WriteAllText("config.json","{\"network\":{\"mode\":\"offline\"},\"unrelated\":{\"value\":345},\"mods\":{\"off\":{\"enable\":\"0\"}}}");
+            AmeRuntimeConfig.Load(Path.Combine(root,"config.json"));
+            string dir=Path.Combine(root,"mods");
+            string empty=Directory.CreateDirectory(Path.Combine(root,"empty")).FullName;
+            Run("Initialize",null,empty,Path.Combine(root,"assets"));
+            Check(AmePluginHost.LoadedCount==0,"no optional plugins");
+            Phase(GamePhase.MusicSelect);
+            Pressure(null);
+            Phase(GamePhase.TrackStart);Admission(null,false,"host intro");
+            Phase(GamePhase.Game);Admission(null,false,"host game");
+            Phase(GamePhase.Result,()=>Admission(null,false,"host game releasing"));
+            Admission(null,true,"host result");
+            Run("ShutdownAll");
+            Admission(null,false,"host disposed");
+            lastScreen=null;
+            var discovered=AmePluginHost.DiscoverPlugins(dir);
+            Check(discovered.Count==1 && discovered[0].Manifest.Id=="old" &&
+                File.Exists(discovered[0].DllPath) && !File.Exists("trace.txt"),"legacy discovery has no side effects");
+            Run("Initialize",null,dir,Path.Combine(root,"assets"));
+            Check(AmePluginHost.LoadedCount==5,"initial "+AmePluginHost.LoadedCount);
+            Check(Hidden()==3,"independent visual scopes");
+            Before("bad.start","child.load");
+            Check(Count("good.start")==1 && Count("old.start")==1,"both contracts");
+            foreach(string id in new[]{"disabled","off","missing","cycle1","cycle2","dup","left","right","version","startchild"})
+                Check(Count(id+".load")==0,id);
+            foreach(string id in new[]{"load","start"})
+            {
+                Check(Count(id+".stop")==1,id+" rollback");
+                Before(id+".second",id+".first");
+            }
+            Check(File.ReadAllText("config.json").Contains("345"),"settings preserve unknown");
+            var actions=(IActionRegistry)Service("Actions");
+            Check(actions.TryInvoke("old.test",0),"legacy registered");
+            Phase(GamePhase.MusicSelect);
+            var live=Scope("good");
+            var broken=Scope("bad");
+            Pressure(live);
+            Check(broken.CanPrepare,"pre-fault scope");
+            Check(Count("old.phase")==1 && Count("good.phase")==1 && Count("start.phase")==0,"phase");
+            Run("TickUpdate"); Run("TickLateUpdate"); Run("TickOnGui");
+            Check(AmePluginHost.LoadedCount==3,"fault cascade");
+            Check(!broken.CanPrepare && live.CanPrepare,"faulted scope cannot resume");
+            Check(Hidden()==1,"drop only faulted grade");
+            Before("child.stop","bad.stop");
+            Before("bad.second","bad.first");
+            Check(Count("bad.tick")==1 && Count("bad.gui")==0 && Count("child.tick")==0,"fault frame");
+            Check(Count("load.tick")==0 && Count("start.tick")==0 && Count("good.after")==1,"iteration");
+            Set("old",false);
+            Check(!actions.TryInvoke("old.test",0),"legacy registry cleanup");
+            Phase(GamePhase.Result);Run("TickUpdate");
+            Check(Count("old.phase")==1 && Count("old.tick")==1,"legacy event cleanup");
+            Check(Count("good.once")==1 && Count("good.after")==2 && Count("bad.tick")==1,"no leaks");
+            Set("old",true);
+            Check(actions.TryInvoke("old.test",0) && Count("old.action")==2,"hot reactivate");
+            Set("good",false);
+            Check(AmePluginHost.LoadedCount==3,"live restart-only consumer is pinned");
+            Set("off",true);
+            var stopped=Scope("off");
+            Check(stopped.CanPrepare,"new scope has current budget");
+            Check(Count("off.start")==1,"hot start");
+            Set("off",false);
+            Check(!stopped.CanPrepare && live.CanPrepare,"closed scope cannot resume");
+            Run("TickUpdate");
+            Check(Count("off.stop")==1 && Count("off.tick")==0,"hot stop");
+            Phase(GamePhase.TrackStart);
+            Admission(live,false,"plugin intro");
+            Check(AmeRuntimeConfig.TryUpdateModSettings("off",new Dictionary<string,string>{{"enable","1"}}),"save hot setting");
+            host.GetField("_lastWrite",Priv).SetValue(null,DateTime.MinValue);
+            host.GetField("_nextCheck",Priv).SetValue(null,unchecked(Environment.TickCount-1));
+            Run("TickUpdate");Phase(GamePhase.Game);Run("TickUpdate");
+            Admission(live,false,"plugin game");
+            Check(Count("off.start")==1,"no reload on intro or gameplay");
+            long game=live.Current.Id;
+            Phase(GamePhase.Result,()=>Admission(live,false,"game still holds resources"));
+            Admission(live,true,"only result remains");
+            Check(live.Current.Id!=game && live.Current.Phase==Ame.Api.Phase.Result,"late release preserves result");
+            Run("TickUpdate");
+            Check(Scope("off").CanPrepare && !stopped.CanPrepare,"reactivation is a new owner");
+            Check(Count("off.start")==2 && Count("off.tick")==1,"apply deferred at result");
+            Check(Count("good.tick")==6 && Count("old.tick")==5,"unaffected callbacks during toggle");
+            Run("ShutdownAll"); Run("ShutdownAll");
+            Check(!live.CanPrepare,"no preparation after shutdown");
+            Phase(GamePhase.Logout); Run("TickUpdate");Run("TickLateUpdate");Run("TickOnGui");
+            Check(AmePluginHost.LoadedCount==0,"shutdown");
+            // Logout above is deliberately after ShutdownAll. The listener must already be gone.
+            Check(Hidden()==0,"visual shutdown after rollback");
+            Check(Count("good.entered")==5 && Count("good.drop")==5 && Count("good.left")==4,"one lease per visit");
+            Check(Count("good.early")==5 && Count("good.stale")==5,"idempotent and stale");
+            Check(Count("good.session")==1 && Count("good.track")==1,"shared owners");
+            Check(Count("old.stop")==2 && Count("good.stop")==1 && Count("old.tick")==5,"exactly once");
+            Before("pinned.stop","good.stop");
+            Check(Count("good.first")==1 && Count("good.gui")==1 && Count("good.phase")==5,"owned lifetimes");
+            Check(!actions.TryInvoke("old.test",0),"legacy shutdown");
+            Console.WriteLine("Mod host: {0} checks passed",passed);
+            return 0;
+        }
+        catch(Exception e)
+        {
+            if(File.Exists("logs/ame_runtime.log")) Console.WriteLine(File.ReadAllText("logs/ame_runtime.log"));
+            if(File.Exists("trace.txt")) Console.WriteLine(File.ReadAllText("trace.txt"));
+            Console.Error.WriteLine(e);
+            return 1;
+        }
+    }
+}

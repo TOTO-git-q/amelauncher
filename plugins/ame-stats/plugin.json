@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 2,
+  "id": "ame-stats",
+  "name": "AmeStats",
+  "version": "1.0.0",
+  "apiVersion": "1.0",
+  "kind": "plugin",
+  "description": "原生游玩统计、鲁棒判定偏差拟合、B50 升分雷达与 Sanctuary 生涯快照同步",
+  "entryDll": "AmeStats.dll",
+  "entryType": "AmeStats.AmeStatsPlugin",
+  "loadOrder": 100,
+  "hotToggle": true,
+  "requires": [],
+  "conflicts": [],
+  "settingsSection": "AmeStats",
+  "settings": [
+    {
+      "key": "enable",
+      "type": "bool",
+      "default": "1",
+      "defaultLabel": "启用游玩统计与 B50 生涯快照"
+    }
+  ],
+  "contract": "Ame.Api"
+}

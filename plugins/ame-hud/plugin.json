@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 2,
+  "id": "ame-hud",
+  "name": "AmeHud",
+  "version": "1.0.0",
+  "apiVersion": "1.0",
+  "kind": "plugin",
+  "description": "实时像素判定偏差条、结算 Windose 偏差分布、解耦准心圆环、像素 FAST/LATE 与去圆环遮罩",
+  "entryDll": "AmeHud.dll",
+  "entryType": "AmeHud.AmeHudPlugin",
+  "loadOrder": 90,
+  "hotToggle": true,
+  "requires": [],
+  "conflicts": [],
+  "settingsSection": "AmeHud",
+  "settings": [
+    {
+      "key": "enable",
+      "type": "bool",
+      "default": "1",
+      "defaultLabel": "启用像素 HUD 与准心偏差系统"
+    },
+    {
+      "key": "centerDisplayMode",
+      "type": "int",
+      "default": "1",
+      "defaultLabel": "中央达成率缩进模式 (0=原版, 1=避让偏差条, 2=始终缩进)"
+    },
+    {
+      "key": "pixelFastLate",
+      "type": "bool",
+      "default": "1",
+      "defaultLabel": "使用像素 FAST/LATE 判定字"
+    }
+  ],
+  "contract": "Ame.Api"
+}

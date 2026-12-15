@@ -1,0 +1,81 @@
+using System;
+using System.IO;
+using Ame.Api;
+
+// Compiled with independent assembly names by ModHostChecks.ps1.
+public sealed class Probe : IPlugin
+{
+    private IPluginContext host;
+    private class Lease : IDisposable
+    {
+        private readonly Action release;
+        internal Lease(Action action) { release=action; }
+        public void Dispose() { release(); }
+    }
+    private void Trace(string message)
+    {
+        File.AppendAllText("trace.txt",host.Id+"."+message+"\n");
+    }
+    public void OnLoad(IPluginContext context)
+    {
+        host=context;
+        Trace("load");
+        if (Path.GetFileName(host.DataDirectory)!=host.Id || !Directory.Exists(host.DataDirectory) ||
+            File.ReadAllText(host.ResourcePath("hello.txt"))!=host.Id ||
+            !host.IsOffline || host.Get("color")!="blue") throw new Exception("context");
+        try { host.ResourcePath("../not-allowed"); throw new Exception("escape"); }
+        catch (InvalidDataException) { }
+        host.Own(new Lease(()=>Trace("first")));
+        host.Own(new Lease(()=>{Trace("second");if(host.Id=="bad") throw new Exception("lease");}));
+        host.OnFrame(()=>{Trace("tick"); if(host.Id=="bad") throw new Exception("frame");});
+        host.OnFrame(()=>Trace("late"),Frame.LateUpdate);
+        host.OnFrame(()=>Trace("gui"),Frame.Gui);
+        host.OnPhaseChanged((a,b)=>Trace("phase"));
+        var fx=(IHitFeedback)host;
+        if (host.Id=="load" || host.Id=="bad") fx.HideBursts(HitBurst.Critical);
+        if (host.Id=="start") fx.HideBursts(HitBurst.Perfect);
+        if (host.Id=="good")
+        {
+            var temp=fx.HideBursts(HitBurst.Perfect|HitBurst.Critical);
+            fx.HideBursts(HitBurst.Perfect);
+            temp.Dispose(); temp.Dispose();
+            try { fx.HideBursts((HitBurst)9);throw new Exception("unsupported grade"); }
+            catch (ArgumentOutOfRangeException) { }
+        }
+        if(host.Id=="load") throw new Exception("load");
+        if(host.Id=="good")
+        {
+            IVisitContext visits=host as IVisitContext;
+            if (visits==null)throw new Exception("missing ownership capability");
+            visits.OnVisit((info,change)=>{
+                if (change==VisitChange.Released) {Trace("left");return;}
+                Trace("entered");
+                if(info.Id!=visits.Current.Id)throw new Exception("stale visit");
+                visits.OwnFor(Lifetime.Page,info.Id,new Lease(()=>Trace("drop")));
+                IDisposable early=visits.OwnFor(Lifetime.Page,info.Id,new Lease(()=>Trace("early")));
+                early.Dispose();
+                early.Dispose();
+                visits.OwnFor(Lifetime.Page,info.Id+200,new Lease(()=>Trace("stale")));
+                if(info.Phase==Phase.Game)
+                    visits.OwnFor(Lifetime.Track,info.Track,new Lease(()=>Trace("track")));
+                if(info.Phase==Phase.MusicSelect)
+                    visits.OwnFor(Lifetime.Session,info.Session,new Lease(()=>Trace("session")));
+            });
+            if(!host.Set("local","saved") || host.Set("enable","0") || host.Get("local")!="saved")
+                throw new Exception("settings");
+            IDisposable disposable=null;
+            disposable=host.OnFrame(()=>{Trace("once");disposable.Dispose();});
+            host.OnFrame(()=>Trace("after"));
+        }
+    }
+    public void OnEnable()
+    {
+        Trace("start");
+        if(host.Id=="start") throw new Exception("enable");
+    }
+    public void OnDisable()
+    {
+        Trace("stop");
+        if(host.Id=="bad") throw new Exception("disable");
+    }
+}

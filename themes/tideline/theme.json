@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "id": "tideline",
+  "name": "潮汐线",
+  "roles": {
+    "category": {
+      "color": "#76DAD5",
+      "alpha": 0.84,
+      "width": 258,
+      "height": 5,
+      "y": -62,
+      "fadeMs": 290,
+      "rise": 8
+    },
+    "selection": {
+      "color": "#FFF0AF",
+      "alpha": 0.78,
+      "width": 204,
+      "height": 5,
+      "y": -46,
+      "cycleMs": 3100,
+      "rise": 3
+    },
+    "title": {
+      "label": "T I D E L I N E",
+      "font": "Segoe UI",
+      "fontSize": 20,
+      "color": "#214B67",
+      "alpha": 0.87,
+      "width": 260,
+      "height": 42,
+      "x": -290,
+      "y": -104,
+      "fadeMs": 420,
+      "rise": 7
+    },
+    "difficulty": {
+      "color": "#5EDBD0",
+      "alpha": 0.92,
+      "width": 56,
+      "height": 6,
+      "x": 204,
+      "y": -68
+    },
+    "backdrop": {
+      "color": "#7BD7E5",
+      "alpha": 0.14,
+      "width": 950,
+      "height": 236,
+      "x": 0,
+      "y": -265,
+      "fadeMs": 540
+    },
+    "transition": {
+      "label": "·  ·  ·",
+      "color": "#094458",
+      "alpha": 0.8,
+      "fontSize": 36,
+      "width": 240,
+      "height": 50,
+      "y": -430,
+      "fadeMs": 650,
+      "rise": 18
+    }
+  }
+}

@@ -1,0 +1,250 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Security.Cryptography;
+using AmeLauncher;
+
+public static class PackageChecks
+{
+    static Assembly app=typeof(LauncherPaths).Assembly;
+    static string root=Directory.GetCurrentDirectory();
+    static string pkg=Path.Combine(root,"game");
+    static UTF8Encoding utf8=new UTF8Encoding(false);
+    const BindingFlags Hidden=BindingFlags.NonPublic|BindingFlags.Static;
+    const string Target="Sinmai_Data/StreamingAssets/A000/AssetBundleImages/chara/a.ab";
+    const string Resources="Sinmai_Data/resources.assets";
+    const string Extra="Sinmai_Data/StreamingAssets/A500/DataConfig.xml";
+    static int passed;
+    static AmeConfig cfg;
+    static void Check(bool ok,string label)
+    {
+        if(!ok) throw new Exception("Check failed: "+label);
+        passed++;
+    }
+    static object Call(string type,string method,params object[] args)
+    {
+        try { return app.GetType("AmeLauncher."+type,true).GetMethod(method,Hidden).Invoke(null,args); }
+        catch(TargetInvocationException e) { throw e.InnerException; }
+    }
+    static string Get(object value,string name)
+    {
+        return (string)value.GetType().GetProperty(name,BindingFlags.Instance|BindingFlags.NonPublic).GetValue(value,null);
+    }
+    static void Write(string name,string text)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(name)));
+        File.WriteAllText(name,text,utf8);
+    }
+    static string Read(string name) {return File.ReadAllText(name);}
+    static string Sha(string value)
+    {
+        using(var hash=SHA256.Create()) return BitConverter.ToString(hash.ComputeHash(utf8.GetBytes(value))).Replace("-","");
+    }
+    static string Manifest(string id,string more="")
+    {
+        return "{\"id\":\""+id+"\",\"entryDll\":\"Probe.dll\",\"entryType\":\"Probe\",\"version\":\"1.0.0\",\"apiVersion\":\"1.0\",\"contract\":\"Ame.Api\""+more+"}";
+    }
+    static void Entry(ZipArchive zip,string path,byte[] bytes)
+    {
+        using(var stream=zip.CreateEntry(path).Open())stream.Write(bytes,0,bytes.Length);
+    }
+    static string Pack(string spec,string extra=null,string prefix="")
+    {
+        string path=Guid.NewGuid().ToString("N")+".amemod";
+        using(var zip=ZipFile.Open(path,ZipArchiveMode.Create))
+        {
+            Entry(zip,prefix+"plugin.json",utf8.GetBytes(spec));
+            Entry(zip,prefix+"Probe.dll",File.ReadAllBytes("Probe.dll"));
+            Entry(zip,prefix+"content/title.txt",utf8.GetBytes("hello"));
+            if(extra!=null) Entry(zip,extra,new byte[]{1,2,3});
+        }
+        return Path.GetFullPath(path);
+    }
+    static string Install(string src){return (string)Call("ModVault","Install",Path.GetFullPath(src),cfg);}
+    static void Block(string src,string reason)
+    {
+        bool failed=false;
+        try {Install(src);}catch(Exception){failed=true;}
+        Check(failed && Directory.GetDirectories("mods",".install-*").Length==0,"reject "+reason);
+    }
+    static void Folder(string path,string spec)
+    {
+        Write(path+"/plugin.json",spec);
+        File.Copy("Probe.dll",path+"/Probe.dll");
+    }
+    static string Toggle(string id,bool running=false){return (string)Call("ModVault","Toggle",cfg,id,running);}
+    static bool Enabled(string id){return cfg.Mods[id]["enable"]=="1";}
+    static void Packages()
+    {
+        Directory.CreateDirectory("mods");
+        Write("ame.json","{\"unknown\":{\"unrelated\":123},\"mods\":{}}");
+        cfg=ConfigStore.LoadChecked("ame.json");
+        Check(LauncherPaths.DistRoot==root,"private path");
+        foreach(var item in new[]{"../unpacked","a/../../out","/rooted","a\\..\\b","C:/path","foo:ads","con.txt","bad.","CONTENT/Title.txt","Plugin.json"})
+            Block(Pack(Manifest("wrong"),item),item);
+        Check(!File.Exists("unpacked") && !File.Exists("mods/unpacked"),"no traversal writes");
+        Block(Pack(Manifest("..")),"bad id");
+        Block(Pack(Manifest("no",",\"apiVersion\":\"1.0\"")),"duplicate key");
+        Block(Pack(Manifest("no",",\"schemaVersion\":3")),"future format");
+        Block(Pack(Manifest("no").Replace("\"Probe\"","\"DoesNotExist\"")),"missing entry type");
+        Block(Pack(Manifest("no"),"Ame.Api.dll"),"bundled shared API");
+        Block(Pack(Manifest("no").Replace("Ame.Api","OtherApi")),"unknown contract");
+        Block(Pack(Manifest("no").Replace("1.0\"","2.0\"")),"api");
+        Block(Pack(Manifest("no",",\"dataPaths\":[\"../other\"]")),"data path");
+        Block(Pack(Manifest("no",",\"requires\":[\"illegal@x\"]")),"dependency syntax");
+        Block(Pack(Manifest("no",",\"skinPack\":\"missing\"")),"skin");
+        Block(Pack(Manifest("no",",\"settings\":["+new string('[',70)+new string(']',70)+"]")),"depth");
+        Folder("bad",Manifest("bad"));
+        Write("bad/Probe.dll","invalid");
+        Block("bad","invalid DLL");
+        string zip=Pack(Manifest("first",",\"hotToggle\":true"),null,"plugin/");
+        Install(zip);
+        Check(Enabled("first") && Read("mods/first/content/title.txt")=="hello","single-root zip");
+        Check(Read("ame.json").Contains("123"),"preserve config");
+        Block(zip,"same id");
+        Check(Read("mods/first/content/title.txt")=="hello","no replacement");
+        Folder("dir",Manifest("dependent",",\"requires\":[\"first@>=1.0.0\"]"));
+        Install("dir");
+        Check(Enabled("dependent"),"legacy folder form");
+        Toggle("first"); Check(Enabled("first"),"protect active dependent");
+        Toggle("dependent",true);Check(Enabled("dependent"),"no cold swap");
+        Toggle("dependent");Toggle("first",true);
+        Check(!Enabled("first") && !Enabled("dependent"),"toggle");
+        Install(Pack(Manifest("orphan",",\"requires\":[\"absent\"]")));
+        Check(!Enabled("orphan"),"install missing dependency disabled");
+        Toggle("first");
+        Install(Pack(Manifest("clash",",\"conflicts\":[\"first\"]")));
+        Check(!Enabled("clash") && Enabled("first"),"do not deactivate working plugin");
+        Toggle("clash");Check(!Enabled("clash"),"don't enable conflicting plugin");
+        string json=Read("ame.json");
+        Write("ame.json","{");
+        Block(Pack(Manifest("rollback")),"save rollback");
+        Check(!Directory.Exists("mods/rollback") && Read("ame.json")=="{","broken cfg left alone");
+        Write("ame.json",json);
+        Write("ame.json","{\"mods\":{\"broken\":\"keep\"}}");
+        Block(Pack(Manifest("broken")),"preserve invalid preferences");
+        Check(!Directory.Exists("mods/broken") && Read("ame.json").Contains("keep"),"bad section protected");
+        Write("ame.json",json);
+        Directory.Move("mods","archives");
+        Directory.CreateDirectory("mods");
+        cfg=ConfigStore.LoadChecked("ame.json");
+    }
+    static string Change(string rel,string source,string from,string to)
+    {
+        return "{\"op\":\"replace\",\"target\":\""+rel+"\",\"source\":\""+source+"\",\"stockSha256\":\""+Sha(from)+"\",\"patchedSha256\":\""+Sha(to)+"\"}";
+    }
+    static string Skin(string entries){return "{\"schemaVersion\":1,\"mode\":\"full\",\"entries\":["+entries+"]}";}
+    static object Prepare(){return Call("ModSession","Prepare",pkg,cfg);}
+    static string Data(object session){return Get(session,"DataRoot");}
+    static void Assets()
+    {
+        Write("game/"+Resources,"base");
+        Write("game/"+Target,"one");
+        Write("game/Sinmai_Data/boot.config","sibling");
+        Write("game/Sinmai_Data/Managed/check","link");
+        Write("game/Sinmai_Data/StreamingAssets/A000/other/untouched.txt","untouched");
+        string one=Change(Target,"assets/replacement","one","two");
+        string top=Change(Resources,"assets/main","base","other");
+        string opt=",\"skinPack\":\"skin.json\"";
+        Folder("local",Manifest("skin",opt));
+        Write("local/skin.json",Skin(one+","+top));
+        Write("local/assets/replacement","two");
+        Block("local","missing payload");
+        Write("local/assets/main","other");
+        Write("local/skin.json",Skin(one+","+one));
+        Block("local","same target");
+        Write("local/skin.json",Skin(Change("Sinmai_Data/Managed/x.dll","assets/main","base","other")));
+        Block("local","managed path");
+        string older=top.TrimEnd('}')+",\"previousSha256\":[\""+Sha("prior").ToLowerInvariant()+"\"]}";
+        Write("local/skin.json",Skin(older.Replace(Sha("prior").ToLowerInvariant(),"oops")));
+        Block("local","bad prior digest");
+        Write("local/skin.json",Skin(older.Replace(Sha("prior").ToLowerInvariant(),Sha("other"))));
+        Block("local","cannot list output as a previous version");
+        Write("local/skin.json",Skin(one+","+older));
+        Install("local");
+        string view=Data(Prepare());
+        if(view==null) throw new Exception(Read("logs/mods.log"));
+        string rel=Target.Substring("Sinmai_Data/".Length);
+        Check(Read(view+"/resources.assets")=="other" && Read(view+"/"+rel)=="two","replacement");
+        Check(Read(view+"/Managed/check")=="link" && Read(view+"/boot.config")=="sibling","unchanged branches");
+        Check((File.GetAttributes(view+"/Managed")&FileAttributes.ReparsePoint)!=0,"branch is linked");
+        Check(Read("game/"+Resources)=="base" && Read("game/"+Target)=="one","original intact");
+        Check(Data(Prepare())==view,"warm cache");
+        Write("game/"+Resources,"prior");
+        Check(Read(Data(Prepare())+"/resources.assets")=="other" && Read("game/"+Resources)=="prior","private upgrade with exact prior");
+        Write("mods/skin/assets/main","corrupt");
+        Check(Get(Prepare(),"Skipped")=="skin" && Read("game/"+Resources)=="prior","prior still requires valid replacement");
+        Write("mods/skin/assets/main","other");
+        Write("game/"+Resources,"base");
+        Write(view+"/"+rel,"bad");
+        string rebuilt=Data(Prepare());
+        Check(view!=rebuilt && Read(rebuilt+"/"+rel)=="two","tampered cached copy not reused");
+        Write("game/Sinmai_Data/boot.config","changed");
+        Check(Read(Data(Prepare())+"/boot.config")=="changed","stale siblings");
+        Toggle("skin");
+        Check(Data(Prepare())==null,"no patches on disable");
+        Toggle("skin");
+        Write("mods/skin/assets/main","bad");
+        var broken=Prepare();
+        Check(Get(broken,"Skipped")=="skin" && Data(broken)==null,"wrong payload disables entire pack");
+        Write("mods/skin/assets/main","other");
+        Write("game/"+Resources,"revision");
+        Check(Get(Prepare(),"Skipped")=="skin" && Read("game/"+Resources)=="revision","different base");
+        Write("game/"+Resources,"base");
+        Write("local/plugin.json",Manifest("second",opt));
+        Install("local");
+        var clash=Prepare();
+        Check(Get(clash,"Skipped").Split(',').Length==2 && Data(clash)==null,"two packs conflict");
+        Directory.Move("mods/skin","skin.removed");
+        Directory.Move("mods/second","second.removed");
+        Check(Data(Prepare())==null,"remove restores stock");
+        Folder("mods/ngo-style",Manifest("ngo-style",opt).Replace("Ame.Api","SinMod.Api"));
+        Write("mods/ngo-style/skin.json",Skin(top));
+        Write("game/"+Resources,"other");
+        Check(Get(Prepare(),"Skipped")=="" && Read("assets/data/ngo-style/skin/"+Sha("other"))=="other","adopt known local payload");
+        Write("game/"+Resources,"base");
+        Check(Read(Data(Prepare())+"/resources.assets")=="other" && Read("game/"+Resources)=="base","apply to matching stock from cache");
+        Directory.Move("mods/ngo-style","style.removed");
+        Write("game/"+Resources,"patched");
+        Write("game/"+Extra,"custom");
+        Write("game/NGO_skin_backup/files/"+Resources,"base");
+        Write("game/NGO_skin_backup/state.json","{\"format\":1,\"entries\":{\""+Resources+"\":{\"existed\":true,\"orig_sha256\":\""+Sha("base")+"\",\"written_sha256\":\""+Sha("patched")+"\"},\""+Extra+"\":{\"existed\":false,\"orig_sha256\":null,\"written_sha256\":\""+Sha("custom")+"\"}}}");
+        string old=Data(Prepare());
+        Check(old!=null && Read(old+"/resources.assets")=="base","legacy restored virtually");
+        Check(!File.Exists(old+"/StreamingAssets/A500/DataConfig.xml") && Read("game/"+Extra)=="custom","added file hidden in view only");
+        Write("game/"+Extra,"user");
+        Write("game/NGO_skin_backup/files/"+Resources,"corrupt");
+        Check(Data(Prepare())==null && Read("game/"+Resources)=="patched" && Read("game/"+Extra)=="user","reject unverified backup");
+        Write("assets/LocalAssets/PartnerLive2D/select_layout.ini","mine");
+        Write("assets/LocalAssets/PartnerLive2D/boot/file","image");
+        Write("assets/LocalAssets/PartnerLive2D/model/file","model");
+        Call("LegacySkin","SeparateContent",Path.Combine(root,"assets"));
+        string dedicated="assets/LocalAssets/NgoStyle/";
+        Check(Read(dedicated+"boot/file")=="image" && !Directory.Exists(dedicated+"model"),"style split");
+        Write(dedicated+"select_layout.ini","changed");
+        Call("LegacySkin","SeparateContent",Path.Combine(root,"assets"));
+        Check(Read(dedicated+"select_layout.ini")=="changed","keep customized content");
+    }
+    public static int Main()
+    {
+        try
+        {
+            Packages();
+            Console.WriteLine("Install: {0} checks passed",passed);
+            int before=passed;
+            Assets();
+            Console.WriteLine("Resources: {0} checks passed",passed-before);
+            return 0;
+        }
+        catch(Exception e)
+        {
+            if (File.Exists("logs/mods.log")) Console.Error.WriteLine(Read("logs/mods.log"));
+            Console.Error.WriteLine(e);
+            return 1;
+        }
+    }
+}

@@ -1,0 +1,18 @@
+using System;
+using System.IO;
+using SinMod.Api;
+
+public sealed class LegacyProbe : IPlugin
+{
+    private void Trace(string name) { File.AppendAllText("trace.txt","old."+name+"\n"); }
+    public void OnLoad(IPluginContext context)
+    {
+        Trace("load");
+        context.Lifecycle.OnPhaseChanged((a,b)=>Trace("phase"));
+        context.Actions.RegisterHandler("old.test",ev=>Trace("action"));
+        context.RegisterUpdate(()=>Trace("tick"),UpdatePhase.Update);
+        if(!context.Device.IsOfflineMode) throw new Exception("mode");
+    }
+    public void OnEnable(IPluginContext context) { Trace("start"); }
+    public void OnDisable() { Trace("stop"); }
+}

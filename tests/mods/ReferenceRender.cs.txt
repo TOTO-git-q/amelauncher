@@ -1,0 +1,9 @@
+using System;
+using SinMod.ChartImport;
+class ReferenceRender
+{
+    static void Main(string[] args)
+    {
+        ImportAudio.CreateEncoded(args[0],float.NaN,10f,args[1],ImportAudio.GainPolicy.NormalizedChart,0,false,0);
+    }
+}

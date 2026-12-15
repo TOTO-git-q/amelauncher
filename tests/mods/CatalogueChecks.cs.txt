@@ -1,0 +1,81 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Xml.Serialization;
+using DataManager = Manager.DataManager;
+using Manager.MaiStudio.Serialize;
+
+// Test-only. Compile into an isolated test plugin. Start Run on a worker
+// after the guest entry page is reached, without starting a play session.
+internal static class CatalogueChecks
+{
+    private delegate bool Decode<T>(string path, out T record);
+    private const BindingFlags All = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+    internal static void Run(string package, Action<string> log)
+    {
+        try
+        {
+            var runtime = Array.Find(AppDomain.CurrentDomain.GetAssemblies(), a => a.GetName().Name == "AmeRuntime");
+            var type = runtime.GetType("AmeRuntime.Patches.CatalogueXml+Record`1", true);
+            var packs = new List<string>();
+            foreach (string part in new[] { "Sinmai_Data/StreamingAssets", "option" })
+            {
+                string dir = Path.Combine(package, part);
+                if (Directory.Exists(dir)) packs.AddRange(Directory.GetDirectories(dir));
+            }
+            int total = 0;
+            total += Compare<TitleData>("Title", packs, type, log);
+            total += Compare<IconData>("Icon", packs, type, log);
+            total += Compare<FrameData>("Frame", packs, type, log);
+            total += Compare<PlateData>("Plate", packs, type, log);
+            log("Catalogue PASS " + total);
+        }
+        catch (Exception ex) { log("Catalogue FAIL " + ex); }
+    }
+
+    private static int Compare<T>(string stem, List<string> packs, Type type, Action<string> log)
+    {
+        var reader = type.MakeGenericType(typeof(T));
+        var old = (Decode<T>)typeof(DataManager).GetMethod("Deserialize", All).MakeGenericMethod(typeof(T)).CreateDelegate(typeof(Decode<T>));
+        var current = (Decode<T>)reader.GetMethod("Read", All).CreateDelegate(typeof(Decode<T>));
+        var serializer = new XmlSerializer(typeof(T));
+        int count = 0;
+        string sample = null;
+        foreach (string pack in packs)
+        {
+            var folder = Path.Combine(pack, stem.ToLowerInvariant());
+            if (!Directory.Exists(folder)) continue;
+            foreach (string path in Directory.GetFiles(folder, stem + ".xml", SearchOption.AllDirectories))
+            {
+                if (!old(path, out var original) || !current(path, out var candidate))
+                    throw new Exception("Invalid file " + path);
+                if (!string.Equals(Canonical(serializer, original), Canonical(serializer, candidate), StringComparison.Ordinal))
+                    throw new Exception("Different model " + path);
+                if (sample == null) sample = path;
+                count++;
+            }
+        }
+        if (count == 0) throw new Exception("No data for " + stem);
+        var warned = reader.GetField("_warned", All);
+        if ((bool)warned.GetValue(null)) throw new Exception("Unexpected fallback in " + stem);
+        // A missing file must keep the original error path. Never create a
+        // fixture in the library or let a partial record count as a success.
+        string missing = sample + ".ame-missing-test";
+        if (File.Exists(missing)) throw new Exception("Test path already exists");
+        if (old(missing, out _) || current(missing, out _) || !(bool)warned.GetValue(null))
+            throw new Exception("Missing-file fallback failed in " + stem);
+        log("Catalogue " + stem + " equal " + count + ", original fallback checked");
+        return count;
+    }
+
+    private static string Canonical(XmlSerializer serializer, object value)
+    {
+        using (var writer = new StringWriter(System.Globalization.CultureInfo.InvariantCulture))
+        {
+            serializer.Serialize(writer, value);
+            return writer.ToString();
+        }
+    }
+}

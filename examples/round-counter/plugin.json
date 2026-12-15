@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 2,
+  "kind": "plugin",
+  "contract": "Ame.Api",
+  "apiVersion": "1.0",
+  "id": "round-counter",
+  "version": "1.0.0",
+  "name": "本次游玩计数",
+  "description": "在运行日志中统计本次游玩已完成的曲数。",
+  "entryDll": "Ame.RoundCounter.dll",
+  "entryType": "Ame.Examples.RoundCounter",
+  "hotToggle": true,
+  "settings": [
+    {
+      "key": "label",
+      "default": "本次已完成"
+    }
+  ]
+}
