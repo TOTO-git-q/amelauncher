@@ -43,6 +43,7 @@ struct AmeUnifiedConfig {
     int32_t  monitorIndex;
     char     pacer[32];           // singularity / waitable / scanline / native
     bool     singularityTearing;
+    bool     singularityQueueAhead;
     bool     rotateFlip180;
     bool     rtBoost;
     wchar_t  targetDisplay[32];
@@ -252,6 +253,7 @@ static void AmeInitDefaultConfig() {
     g_ameCfg.monitorIndex = 0;
     AmeCopyA(g_ameCfg.pacer, sizeof(g_ameCfg.pacer), "singularity");
     g_ameCfg.singularityTearing = false;
+    g_ameCfg.singularityQueueAhead = false;
     g_ameCfg.rotateFlip180 = false;
     g_ameCfg.rtBoost = true;
     g_ameCfg.selfHealHz = 60;
@@ -449,6 +451,7 @@ static bool AmeLoadUnifiedConfig(HMODULE hSelf) {
             else AmeCopyA(g_ameCfg.pacer, sizeof(g_ameCfg.pacer), "singularity");
         }
         AmeJsonReadBool(ds, de, "singularityTearing", &g_ameCfg.singularityTearing);
+        AmeJsonReadBool(ds, de, "singularityQueueAhead", &g_ameCfg.singularityQueueAhead);
         AmeJsonReadBool(ds, de, "rotateFlip180", &g_ameCfg.rotateFlip180);
         AmeJsonReadBool(ds, de, "rtBoost", &g_ameCfg.rtBoost);
         if (AmeJsonReadString(ds, de, "targetDisplay", tmp, sizeof(tmp)))

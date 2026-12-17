@@ -23,7 +23,7 @@ namespace AmeHud
                 CenterReticle = true,
                 DisableMask = false,
                 CenterDisplayMode = 1,
-                PixelFastLate = true
+                PixelFastLate = false
             };
 
             string json = kernel != null ? kernel.ReadConfigJson() : null;
@@ -44,8 +44,8 @@ namespace AmeHud
                 if (int.TryParse(rawMode, out int mode))
                     snap.CenterDisplayMode = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
 
-                string rawFl = host.Get("pixelFastLate", "1");
-                snap.PixelFastLate = ParseBool(rawFl, true);
+                string rawFl = host.Get("pixelFastLate", "0");
+                snap.PixelFastLate = ParseBool(rawFl, false);
 
                 var explicitSettings = host as IPluginSettings;
                 if (explicitSettings != null)

@@ -234,13 +234,11 @@ function renderPlay(st) {
   const sel = $('profileSel');
   const prof = st.profiles;
   if (prof && prof.items) {
-    const sig = prof.items.map(p => `${p.id}|${p.name}|${p.mode}|${prof.cachedOfflineUsers || 0}`).join(';;');
+    const sig = prof.items.map(p => `${p.id}|${p.name}|${p.mode}`).join(';;');
     if (sig !== lastProfileSig) {
       lastProfileSig = sig;
-      sel.innerHTML = prof.items.map(p => {
-        const suffix = p.mode === 'offline' && prof.cachedOfflineUsers > 0 ? ' · 已留档' : '';
-        return `<option value="${esc(p.id)}">${esc(p.name + suffix)}</option>`;
-      }).join('');
+      sel.innerHTML = prof.items.map(p =>
+        `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
     }
     if (!switchingProfile) sel.value = prof.activeId || 'online';
     sel.disabled = !!st.running || !!st.busy || switchingProfile;
@@ -267,9 +265,18 @@ function describeCheck(k, v, c) {
 }
 
 $('profileSel').onchange = async () => {
-  switchingProfile = true;
-  try { await api.profileSelect($('profileSel').value); }
-  finally { switchingProfile = false; }
+  const sel = $('profileSel');
+  sel.disabled = switchingProfile = true;
+  try {
+    const result = await api.profileSelect(sel.value);
+    if (!result || !result.ok) showToast(result?.error || '切换渠道失败');
+    else if (activeTab === 'settings') await loadSettingsTab();
+  } catch (e) { showToast(e.message || '切换渠道失败'); }
+  finally {
+    switchingProfile = false;
+    sel.value = S?.profiles?.activeId || 'online';
+    sel.disabled = !!(S?.running || S?.busy);
+  }
 };
 $('btnStart').onclick = () => api.start();
 $('btnFocus').onclick = () => api.focus();
@@ -1630,11 +1637,25 @@ function renderSettingsState(st) {
   for (const p of plugins) {
     const row = document.createElement('label');
     row.className = 'compact-row' + (p.enabled ? '' : ' off');
-    const locked = p.canToggle === false;
-    row.innerHTML = `<div class="grow"><div class="cr-title">${esc(p.name || p.id)}</div><small>${esc(p.version || '')}</small></div>
-      <input type="checkbox" class="ngo-switch" ${p.enabled ? 'checked' : ''} ${locked ? 'disabled title="此插件不能关闭"' : ''}>`;
+    const restart = p.canToggle === false;
+    const locked = restart && !!st.running;
+    const note = restart ? (locked ? ' · 退出游戏后可更改' : ' · 下次启动游戏生效') : '';
+    row.innerHTML = `<div class="grow"><div class="cr-title">${esc(p.name || p.id)}</div><small>${esc(p.version || '')}${note}</small></div>
+      <input type="checkbox" class="ngo-switch" ${p.enabled ? 'checked' : ''} ${locked ? 'disabled title="退出游戏后可更改"' : ''}>`;
     const cb = row.querySelector('input');
-    cb.onchange = () => { cb.disabled = true; api.pluginToggle(p.id, cb.checked).finally(() => { cb.disabled = locked; }); };
+    cb.onchange = async () => {
+      const desired = cb.checked;
+      cb.disabled = true;
+      try {
+        const r = await api.pluginToggle(p.id, desired);
+        if (!r || !r.ok) cb.checked = !!p.enabled;
+        else { cb.checked = desired; p.enabled = desired; row.classList.toggle('off', !desired); }
+        showToast(r?.message || '插件状态未保存');
+      } catch (e) {
+        cb.checked = !!p.enabled;
+        showToast(e.message || '插件状态未保存');
+      } finally { cb.disabled = locked; }
+    };
     box.appendChild(row);
   }
 }
@@ -1643,6 +1664,8 @@ function fillPureSettings(cfg) {
   $('smUnlockAll').checked = !!cfg.unlockAll;
   $('smInifTicket').checked = !!cfg.inifTicket;
   $('smInfFreedom').checked = !!cfg.infiniteFreedom;
+  $('smScoreSave').checked = !!cfg.scoreAutoSave;
+  $('smSyncPortal').checked = !!cfg.syncPortal;
   $('smShowDecimal').checked = !!cfg.showDecimal;
   $('smTimingDisplay').checked = !!cfg.timingDisplay;
   $('smCenterReticle').checked = !!cfg.centerReticle;
@@ -1683,8 +1706,13 @@ async function applyWallet(patch) {
 }
 
 async function patchSinMod(patch) {
-  const r = await api.sinmodConfigSet(patch);
-  if (r && r.config) smCfg = r.config;
+  try {
+    const r = await api.sinmodConfigSet(patch);
+    if (!r?.ok || !r.config) throw new Error('设置未保存');
+    smCfg = r.config;
+    if (S?.running) showToast('设置已保存，下次启动游戏生效');
+  } catch (e) { showToast(e.message || '设置未保存'); }
+  if (smCfg) fillPureSettings(smCfg);
 }
 
 $('sMon').onchange = () => api.settingsSet({ monitor: $('sMon').value });
@@ -1700,6 +1728,8 @@ $('smUnlockAll').onchange = () => {
   patchSinMod({ unlockAll: on, unlockCollection: on, unlockPartner: on, unlockChara: on, utageUnlock: on, taskSongSkip: on, rivalNoLimit: on });
 };
 $('smInifTicket').onchange = () => patchSinMod({ inifTicket: $('smInifTicket').checked });
+$('smScoreSave').onchange = () => patchSinMod({ scoreAutoSave: $('smScoreSave').checked });
+$('smSyncPortal').onchange = () => patchSinMod({ syncPortal: $('smSyncPortal').checked });
 $('smInfFreedom').onchange = () => patchSinMod({ infiniteFreedom: $('smInfFreedom').checked });
 $('smShowDecimal').onchange = () => {
   const on = $('smShowDecimal').checked;
@@ -1721,7 +1751,10 @@ $('sSaveAcc').onclick = async () => {
 $('pAdd').onclick = async () => {
   const name = $('pName').value.trim(), server = $('pServer').value.trim();
   if (!name) { showToast('先给渠道起个名字'); $('pName').focus(); return; }
-  const r = await api.profileSave({ id: 'ch-' + Date.now().toString(36), name, server });
+  let r;
+  try { r = await api.profileSave({ id: 'ch-' + Date.now().toString(36), name, server }); }
+  catch (e) { showToast(e.message || '添加渠道失败'); return; }
+  if (!r?.ok) { showToast(r?.error || '添加渠道失败'); return; }
   if (r && r.ok) { $('pName').value = ''; $('pServer').value = ''; showToast(`已添加并切换到渠道：${name}`); loadSettingsTab(); }
 };
 $('btnAimeRand').onclick = async () => { $('aimeNewCode').value = await api.randomCard(); };

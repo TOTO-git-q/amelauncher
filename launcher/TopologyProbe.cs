@@ -141,8 +141,14 @@ namespace AmeLauncher
             }
             // Unity always renders at the original portrait dimensions.
             // Only the final presentation surface can use the panel's native axis.
-            if (d.Singularity && !d.SingularityTearing.HasValue)
-                d.SingularityTearing=monitor.Hz==59 || monitor.Hz==60;
+            if (d.Singularity)
+            {
+                bool sixty = monitor.Hz == 59 || monitor.Hz == 60;
+                bool automatic = !d.SingularityTearing.HasValue;
+                d.SingularityTearing = d.SingularityTearing ?? sixty;
+                d.SingularityQueueAhead = sixty && d.SingularityTearing == true &&
+                    (d.SingularityQueueAhead ?? automatic);
+            }
             d.TargetDisplay=monitor.DeviceName;
             d.MonitorIndex=monitor.Index;
             d.Width=d.SelfHealW=monitor.Width;

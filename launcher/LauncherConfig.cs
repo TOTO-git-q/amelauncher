@@ -51,6 +51,7 @@ namespace AmeLauncher
         [DataMember(Name = "serialNo")]   public string SerialNo { get; set; } = "ACAE01A99999999";
         [DataMember(Name = "region")]     public int Region { get; set; } = 1;
         [DataMember(Name = "useHttps")]   public bool UseHttps { get; set; }
+        [DataMember(Name = "primaryOnline", EmitDefaultValue = false)] public AmeChannelProfile PrimaryOnline { get; set; }
         [DataMember(Name = "activeProfile", EmitDefaultValue = false)] public string ActiveProfile { get; set; }
         [DataMember(Name = "profiles", EmitDefaultValue = false)]      public List<AmeChannelProfile> Profiles { get; set; }
     }
@@ -80,6 +81,7 @@ namespace AmeLauncher
         [DataMember(Name = "height")]         public int Height { get; set; } = 1920;
         [DataMember(Name = "singlePlayer")]   public bool SinglePlayer { get; set; } = true;
         [DataMember(Name = "singularity")]    public bool Singularity { get; set; } = true;
+        [DataMember(Name = "singularityQueueAhead", EmitDefaultValue = false)] public bool? SingularityQueueAhead { get; set; }
         [DataMember(Name = "singularityTearing", EmitDefaultValue = false)] public bool? SingularityTearing { get; set; }
         [DataMember(Name = "pacer", EmitDefaultValue = false)] public string Pacer { get; set; }
         [DataMember(Name = "exoskeletonV6")]  public bool ExoskeletonV6 { get; set; } = true;

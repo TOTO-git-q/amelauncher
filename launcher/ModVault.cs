@@ -14,22 +14,28 @@ namespace AmeLauncher
         internal static string Install(string path, AmeConfig cfg) =>
             new ModInstaller(LauncherPaths.ModsDir).Install(path, cfg);
 
-        internal static string Toggle(AmeConfig cfg, string id, bool running)
+        internal static bool SetEnabled(AmeConfig cfg, string id, bool enable, bool running, out string message)
         {
             var catalog = Catalog(cfg);
-            var unit = catalog.All.Single(u => u.Id == id);
-            if (running && !unit.Spec.CanToggle) return "请在退出游戏后更改。";
-            bool enable = !unit.Enabled;
+            var unit = catalog.All.FirstOrDefault(u => PackagePaths.Names.Equals(u.Id, id));
+            if (unit == null) { message = "插件已移除，请刷新列表。"; return false; }
+            if (unit.Enabled == enable) { message = enable ? "已启用。" : "已停用。"; return true; }
+            if (running && !unit.Spec.CanToggle) { message = "请在退出游戏后更改。"; return false; }
             var next = catalog.Replan(u => u == unit ? enable : u.Enabled);
             if (enable)
             {
-                var wanted = next.All.Single(u => u.Id == id);
-                if (!wanted.Ready) return wanted.Problem;
+                var wanted = next.All.Single(u => u.Id == unit.Id);
+                if (!wanted.Ready) { message = wanted.Problem; return false; }
             }
             var dropped = catalog.Ordered.FirstOrDefault(u => u != unit && !next.Ordered.Any(v => v.Id == u.Id));
-            if (dropped != null) return "请先停用依赖此插件的 " + (dropped.Spec.Name ?? dropped.Id) + "。";
-            SaveEnabled(cfg, id, enable);
-            return running ? "已保存，打歌期间的更改会等到本曲结束后生效。" : (enable ? "已启用。" : "已停用。");
+            if (dropped != null)
+            {
+                message = "请先停用依赖此插件的 " + (dropped.Spec.Name ?? dropped.Id) + "。";
+                return false;
+            }
+            SaveEnabled(cfg, unit.Id, enable);
+            message = running ? "已保存，打歌期间的更改会等到本曲结束后生效。" : (enable ? "已启用。" : "已停用。");
+            return true;
         }
 
         internal static void SaveEnabled(AmeConfig cfg, string id, bool enable)

@@ -2047,10 +2047,41 @@ private:
                             AmeElapsedUs(stamp,AmeNowQpc(),g_qpcFreq));
                     }
                 }
+                // Submit a completed frame for the *upcoming* refresh, then keep
+                // the same KMT clock for the producer. A late frame or background
+                // session keeps the original immediate path. Never present twice.
+                const int64_t ready=AmeNowQpc();
+                const UINT age=AmeElapsedUs(m_lastFlipQpc,ready,g_qpcFreq);
+                const bool lead=g_ameCfg.singularityQueueAhead && !m_queueBlocked &&
+                    m_lastFlipQpc && m_estPeriodUs>5000 && age<(UINT)m_estPeriodUs-5000u &&
+                    AmePulseIsOurProcessForeground();
+                if (lead) {
+                    callStart=ready;
+                    hr=m_portalSc->Present(1,0);
+                    if (hr!=S_OK) m_queueLag=0;
+                    if (FAILED(hr)) m_queueBlocked=true;
+                }
                 vblankStart=AmeNowQpc();
-                LONG kmtSt = g_fnKmtWaitVB(&wvb);
+                const bool crossed=lead && AmeElapsedUs(m_lastFlipQpc,vblankStart,g_qpcFreq)>=(UINT)m_estPeriodUs;
+                LONG kmtSt = crossed ? 0 : g_fnKmtWaitVB(&wvb);
                 vblankEnd=AmeNowQpc();
-                if (kmtSt == 0) {
+                if (lead) {
+                    if (kmtSt!=0) CloseKmtAdapter();
+                    // Several consecutive queued refreshes mean the compositor
+                    // is adding latency. Fall back for the rest of this session.
+                    if (hr==S_OK && (m_frameCount & 15u)==0) {
+                        DXGI_FRAME_STATISTICS stats={};
+                        UINT latest=0;
+                        bool behind=m_portalSc->GetFrameStatistics(&stats)==S_OK &&
+                            m_portalSc->GetLastPresentCount(&latest)==S_OK &&
+                            latest>stats.PresentCount && latest-stats.PresentCount>=2u;
+                        m_queueLag=behind ? m_queueLag+1 : 0;
+                        if (m_queueLag>=4) {
+                            m_queueBlocked=true;
+                            LogRaw("Singularity: queued flips lagged, reverting to immediate pacing");
+                        }
+                    }
+                } else if (kmtSt == 0) {
                     if (g_cfg.scanlineOffsetUs > 0) HighPrecisionDelayUs((int64_t)g_cfg.scanlineOffsetUs);
                     callStart=AmeNowQpc();
                     hr = m_portalSc->Present(0, DXGI_PRESENT_ALLOW_TEARING);
@@ -2433,6 +2464,8 @@ private:
     DWORD   m_renderThreadBoostedTid;
 
     UINT    m_frameCount;
+    bool m_queueBlocked = false;
+    UINT m_queueLag = 0;
     int64_t m_lastFlipQpc;
     int64_t m_lastReturnQpc;
     uint32_t m_previousTailUs=0;

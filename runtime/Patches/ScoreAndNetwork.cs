@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using DB;
+using MAI2System;
 using System.Net;
 using System.Net.Cache;
 using System.Net.Security;
@@ -19,16 +22,12 @@ using Process.UserDataNet.State.UserDataULState;
 namespace AmeRuntime.Patches
 {
     /// <summary>
-    /// Per-song checkpoint ScoreAutoSave so mid-session crashes/exits never lose plays.
+    /// Only confirmed playlogs are skipped at final settlement. The native final profile save still runs.
     /// </summary>
     internal static class ScoreAndNetwork
     {
-        private static readonly Queue<Action<Action<bool>>> Pending = new Queue<Action<Action<bool>>>();
-        private static readonly HashSet<string> Scheduled = new HashSet<string>();
-        private static readonly HashSet<string> Saved = new HashSet<string>();
-        private static bool _busy;
+        private static readonly ResultUploads Uploads = new ResultUploads();
         private static MethodInfo _resumeUpload;
-        private static StateULUserAime _pausedUpload;
 
         internal static void Install(Harmony h)
         {
@@ -63,16 +62,16 @@ namespace AmeRuntime.Patches
             }
             catch (Exception ex) { AmeLog.Warn("[ScoreAndNetwork] net log hooks", ex); }
 
-            if (!AmeRuntimeConfig.Current.Gameplay.ScoreAutoSave) return;
+            if (GuestOnly || !AmeRuntimeConfig.Current.Gameplay.ScoreAutoSave) return;
             try
             {
                 _resumeUpload = AccessTools.Method(typeof(StateULUserAime), "RequestUploadUserPlayLogData");
-                if (_resumeUpload == null) return;
+                if (_resumeUpload == null) throw new MissingMethodException("RequestUploadUserPlayLogData");
 
                 h.Patch(AccessTools.Method(typeof(EntryProcess), "OnStart"), postfix: new HarmonyMethod(typeof(ScoreAndNetwork), nameof(OnEntryStart)));
                 h.Patch(AccessTools.Method(typeof(ResultProcess), "OnStart"), postfix: new HarmonyMethod(typeof(ScoreAndNetwork), nameof(OnResultCheckpoint)));
                 h.Patch(_resumeUpload, prefix: new HarmonyMethod(typeof(ScoreAndNetwork), nameof(BeforeFinalLogs)));
-                AmeLog.Info("ScoreAndNetwork (ScoreAutoSave) installed.");
+                AmeLog.Info("ScoreAndNetwork (ScoreAutoSave) installed. Checkpoints: playlog + profile.");
             }
             catch (Exception ex) { AmeLog.Warn("[ScoreAndNetwork] Install error", ex); }
         }
@@ -220,89 +219,88 @@ namespace AmeRuntime.Patches
             catch (Exception ex) { AmeLog.Warn("[Net] online check read failed", ex); }
         }
 
-        private static void OnEntryStart()
-        {
-            if (_busy) return;
-            Pending.Clear();
-            Scheduled.Clear();
-            Saved.Clear();
-            _pausedUpload = null;
-        }
+        private static void OnEntryStart() => Uploads.Reset();
 
         private static void OnResultCheckpoint()
         {
             try
             {
-                int latest = Singleton<GamePlayManager>.Instance.GetScoreListCount() - 1;
-                if (latest < 0) return;
-                for (int p = 0; p < 2; p++)
+                int track = Singleton<GamePlayManager>.Instance.GetScoreListCount() - 1;
+                if (track < 0 || GuestOnly) return;
+                for (int slot = 0; slot < 2; slot++)
                 {
-                    int player = p;
-                    UserData profile = Singleton<UserDataManager>.Instance.GetUserData(player);
-                    if (profile == null || !profile.IsEntry || profile.IsGuest()) continue;
-                    string receipt = player + ":" + latest;
-                    if (!Scheduled.Add(receipt)) continue;
-                    Pending.Enqueue(done => SendPlaylog(player, profile, latest, receipt, done));
+                    int player = slot;
+                    UserData user = Singleton<UserDataManager>.Instance.GetUserData(player);
+                    if (user == null || !user.IsEntry || user.IsGuest()) continue;
+                    Uploads.Enqueue(player, track, (snapshot, complete) =>
+                    {
+                        // Freeze both packets on the result screen. A late network callback
+                        // must not export a different track or run rating work during play.
+                        var token = Singleton<OperationManager>.Instance.GetAccessToken(player);
+                        Action<int> accepted = code => complete(code == 1);
+                        Action<PacketStatus> failed = status => complete(false);
+                        Packet packet;
+                        if (snapshot)
+                        {
+                            RefreshSnapshot(user);
+                            packet = new PacketUpsertUserAll(player, user, token, accepted, failed);
+                        }
+                        else packet = new PacketUploadUserPlaylog(player, user, track, token, accepted, failed);
+                        return () => PacketHelper.StartPacket(packet);
+                    });
                 }
-                Pump();
             }
             catch (Exception ex) { AmeLog.Warn("[ScoreAutoSave] Checkpoint error", ex); }
-        }
-
-        private static void SendPlaylog(int player, UserData profile, int track, string receipt, Action<bool> done)
-        {
-            bool finished = false;
-            Action<bool> finish = ok =>
-            {
-                if (finished) return;
-                finished = true;
-                if (ok) Saved.Add(receipt);
-                AmeLog.Info($"[ScoreAutoSave] player={player} track={track} ok={ok}");
-                done(ok);
-            };
-            try
-            {
-                var token = Singleton<OperationManager>.Instance.GetAccessToken(player);
-                PacketHelper.StartPacket(new PacketUploadUserPlaylog(player, profile, track, token, r => finish(r == 1), _ => finish(false)));
-            }
-            catch (Exception ex)
-            {
-                AmeLog.Warn("[ScoreAutoSave] Packet error", ex);
-                finish(false);
-            }
-        }
-
-        private static void Pump()
-        {
-            if (_busy) return;
-            if (Pending.Count == 0)
-            {
-                if (_pausedUpload != null)
-                {
-                    var u = _pausedUpload;
-                    _pausedUpload = null;
-                    try { _resumeUpload?.Invoke(u, Array.Empty<object>()); } catch { }
-                }
-                return;
-            }
-            _busy = true;
-            var next = Pending.Dequeue();
-            next(_ =>
-            {
-                _busy = false;
-                Pump();
-            });
+            finally { Uploads.Pump(); }
         }
 
         private static bool BeforeFinalLogs(StateULUserAime __instance, int ____index, ref int ____trackNo)
         {
-            if (_busy || Pending.Count > 0)
-            {
-                _pausedUpload = __instance;
-                return false;
-            }
-            while (Saved.Contains(____index + ":" + ____trackNo)) ++____trackNo;
+            if (Uploads.WaitForPending(() => _resumeUpload.Invoke(__instance, Array.Empty<object>()))) return false;
+            ____trackNo = Uploads.NextUnsent(____index, ____trackNo);
             return true;
+        }
+
+        // Same profile fields as the game's settlement, without incrementing the
+        // credit count, granting rewards, changing cards or ending the session.
+        private static void RefreshSnapshot(UserData profile)
+        {
+            profile.CalcTotalValue();
+            var current = profile.RatingList;
+            var existing = new[] { current.RatingList, current.NewRatingList };
+            var recommendations = new[] { new List<UserRate>(), new List<UserRate>() };
+            double[] minimum = existing.Select(list => Math.Ceiling(
+                ((list.Count == 0 ? 0 : list[list.Count-1].SingleRate) + 1f) / GameManager.TheoryRateBorderNum * 10d)).ToArray();
+            for (int difficulty=0;difficulty<profile.ScoreDic.Length;difficulty++)
+            {
+                var scores = profile.ScoreDic[difficulty];
+                if (scores == null) continue;
+                foreach (var played in scores.Values)
+                {
+                    if (played.achivement >= RatingTableID.Rate_22.GetAchive()) continue;
+                    var song = Singleton<DataManager>.Instance.GetMusic(played.id);
+                    if (song == null) continue;
+                    var candidate = new UserRate(played.id, difficulty, played.achivement, (uint)song.version, played.combo);
+                    int group = candidate.OldFlag ? 0 : 1;
+                    if (candidate.Level >= minimum[group] && !existing[group].Contains(candidate))
+                        recommendations[group].Add(candidate);
+                }
+            }
+            foreach (var candidates in recommendations)
+            {
+                candidates.Sort();
+                candidates.Reverse();
+                if (candidates.Count > 20) candidates.RemoveRange(20, candidates.Count - 20);
+            }
+            current.NextRatingList = recommendations[0];
+            current.NextNewRatingList = recommendations[1];
+            var detail = profile.Detail;
+            var version = Singleton<SystemConfig>.Instance.config;
+            detail.LastRomVersion = version.romVersionInfo.versionNo.versionString;
+            detail.LastDataVersion = version.dataVersionInfo.versionNo.versionString;
+            detail.LastGameId = ConstParameter.GameIDStr;
+            detail.LastPlayMode = GameManager.IsCourseMode ? 2 : GameManager.IsFreedomMode ? 1 : 0;
+            detail.EventWatchedDate = TimeManager.GetDateString(TimeManager.PlayBaseTime);
         }
     }
 }

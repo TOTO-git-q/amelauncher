@@ -26,6 +26,8 @@ function Test-PathChoice([int]$hz,[int]$orient,[string]$expected,[string]$extra=
     Assert-Portal ($before -ceq [AmeLauncher.ConfigStore]::ToJson($prefs)) "Changed preference $label"
     if($expected -eq 'singularity') {
         $immediate=($hz -in 59,60)
+        $early=$immediate -and $extra -notmatch 'singularityTearing|singularityQueueAhead'
+        Assert-Portal ($result.singularityQueueAhead -eq $early) "Queue preference $label"
         if($extra -match '"singularityTearing":(true|false)') { $immediate=($Matches[1] -eq 'true') }
         Assert-Portal ($null -ne $result.singularityTearing -and $result.singularityTearing -eq $immediate) "Immediate preference $label"
     }
@@ -36,6 +38,7 @@ foreach($rotation in 1,3) {
         Test-PathChoice $hz $rotation 'singularity'
         Test-PathChoice $hz $rotation 'singularity' ',"singularityTearing":false'
         Test-PathChoice $hz $rotation 'singularity' ',"singularityTearing":true'
+        Test-PathChoice $hz $rotation 'singularity' ',"singularityQueueAhead":false'
         Test-PathChoice $hz $rotation 'singularity' '' ''
         Test-PathChoice $hz $rotation 'waitable' '' 'disconnected'
         Test-PathChoice $hz $rotation 'waitable' ',"pacer":"singularity"' 'external' $false

@@ -228,12 +228,8 @@ namespace AmeLauncher
         {
             var items = new List<object>();
             var custom = cfg.Network.Profiles ?? new List<AmeChannelProfile>();
-            string primaryServer = string.IsNullOrWhiteSpace(cfg.Network.Server) ? "play.mumur.net" : cfg.Network.Server;
-
-            bool hasCustomMatchingCurrent = custom.Any(p =>
-                string.Equals(p.Mode, cfg.Network.Mode, StringComparison.OrdinalIgnoreCase) &&
-                (string.Equals(p.Mode, "offline", StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(p.Server, primaryServer, StringComparison.OrdinalIgnoreCase)));
+            string primaryServer = cfg.Network.PrimaryOnline?.Server ?? cfg.Network.Server;
+            if (string.IsNullOrWhiteSpace(primaryServer)) primaryServer = "play.mumur.net";
 
             items.Add(new
             {
@@ -262,24 +258,9 @@ namespace AmeLauncher
                 });
             }
 
-            string activeId = string.Equals(cfg.Network.Mode, "offline", StringComparison.OrdinalIgnoreCase)
-                ? "offline"
-                : (!string.IsNullOrWhiteSpace(cfg.Network.ActiveProfile) &&
-                   custom.Any(p => string.Equals(p.Id, cfg.Network.ActiveProfile, StringComparison.OrdinalIgnoreCase))
-                    ? cfg.Network.ActiveProfile
-                    : "online");
-
-            int cachedUsers = 0;
-            if (!string.IsNullOrWhiteSpace(cart.PackagePath))
-            {
-                string usersDir = Path.Combine(cart.PackagePath, "LocalAssets", "OfflineCache", "users");
-                if (Directory.Exists(usersDir))
-                {
-                    try { cachedUsers = Directory.GetDirectories(usersDir).Length; } catch { }
-                }
-            }
-
-            return new { activeId, cachedOfflineUsers = cachedUsers, items = items.ToArray() };
+            string activeId = ChannelProfiles.Find(cfg.Network, cfg.Network.ActiveProfile)?.Id ??
+                (string.Equals(cfg.Network.Mode, "offline", StringComparison.OrdinalIgnoreCase) ? "offline" : "online");
+            return new { activeId, items = items.ToArray() };
         }
 
         private object BuildExoskeletonDto()
@@ -411,6 +392,8 @@ namespace AmeLauncher
                 unlockAll = cfg.Gameplay.UnlockAll,
                 inifTicket = cfg.Gameplay.InifTicket,
                 infiniteFreedom = cfg.Gameplay.InfiniteFreedomTime,
+                scoreAutoSave = cfg.Gameplay.ScoreAutoSave,
+                syncPortal = cfg.Display.SingularityTearing != false && (cfg.Display.SingularityQueueAhead ?? !cfg.Display.SingularityTearing.HasValue),
                 showDecimal = cfg.Gameplay.LevelDecimal,
                 timingDisplay = cfg.Visuals.TimingBar,
                 centerReticle = cfg.Visuals.CenterReticle,
@@ -603,8 +586,7 @@ namespace AmeLauncher
 
                     Save(c =>
                     {
-                        if (!string.IsNullOrEmpty(srv)) c.Network.Server = srv;
-                        if (!string.IsNullOrEmpty(key)) c.Network.Keychip = key;
+                        ChannelProfiles.UpdateAccount(c.Network, srv, key);
                         if (!string.IsNullOrEmpty(card))
                         {
                             UpsertCardInConfig(c, string.IsNullOrWhiteSpace(c.Aime.ActiveCard) ? "Main" : c.Aime.ActiveCard, card, true);
@@ -616,32 +598,13 @@ namespace AmeLauncher
 
                 case "profile-select":
                 {
+                    if (game != null || launching) return new { ok = false, error = "请在游戏退出后切换渠道。" };
                     string pid = ArgStr(0);
-                    Save(c =>
-                    {
-                        if (pid == "offline")
-                        {
-                            c.Network.Mode = "offline";
-                            c.Network.ActiveProfile = "offline";
-                        }
-                        else if (pid == "online")
-                        {
-                            c.Network.Mode = "online";
-                            c.Network.ActiveProfile = "online";
-                        }
-                        else
-                        {
-                            var hit = c.Network.Profiles?.FirstOrDefault(p => string.Equals(p.Id, pid, StringComparison.OrdinalIgnoreCase));
-                            if (hit != null)
-                            {
-                                c.Network.Mode = string.IsNullOrWhiteSpace(hit.Mode) ? "online" : hit.Mode;
-                                if (!string.IsNullOrWhiteSpace(hit.Server)) c.Network.Server = hit.Server;
-                                if (!string.IsNullOrWhiteSpace(hit.AimeDb)) c.Network.AimeDb = hit.AimeDb;
-                                if (!string.IsNullOrWhiteSpace(hit.Keychip)) c.Network.Keychip = hit.Keychip;
-                                c.Network.ActiveProfile = hit.Id;
-                            }
-                        }
-                    });
+                    if (pid != "online" && pid != "offline" && ChannelProfiles.Find(cfg.Network, pid) == null)
+                        return new { ok = false, error = "找不到这个渠道。" };
+                    Save(c => ChannelProfiles.Select(c.Network, pid), push: false);
+                    PlayerCareer.Invalidate();
+                    PushState();
                     _ = ProbeNetworkQuietAsync();
                     return new { ok = true };
                 }
@@ -652,7 +615,11 @@ namespace AmeLauncher
                     string id = d != null && d.TryGetValue("id", out var iv) ? iv?.ToString() : ("ch-" + Guid.NewGuid().ToString("N").Substring(0, 6));
                     string name = d != null && d.TryGetValue("name", out var nv) ? nv?.ToString()?.Trim() : "";
                     string server = d != null && d.TryGetValue("server", out var sv) ? sv?.ToString()?.Trim() : "";
-                    if (string.IsNullOrEmpty(name)) return new { ok = false };
+                    if (game != null || launching) return new { ok = false, error = "请在游戏退出后添加渠道。" };
+                    if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name) ||
+                        string.Equals(id, "online", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(id, "offline", StringComparison.OrdinalIgnoreCase))
+                        return new { ok = false, error = "渠道名称或标识无效。" };
                     Save(c =>
                     {
                         if (c.Network.Profiles == null) c.Network.Profiles = new List<AmeChannelProfile>();
@@ -664,10 +631,10 @@ namespace AmeLauncher
                             Mode = string.IsNullOrEmpty(server) ? "offline" : "online",
                             Server = server ?? ""
                         });
-                        c.Network.ActiveProfile = id;
-                        c.Network.Mode = string.IsNullOrEmpty(server) ? "offline" : "online";
-                        if (!string.IsNullOrEmpty(server)) c.Network.Server = server;
-                    });
+                        ChannelProfiles.Select(c.Network, id);
+                    }, push: false);
+                    PlayerCareer.Invalidate();
+                    PushState();
                     _ = ProbeNetworkQuietAsync();
                     return new { ok = true };
                 }
@@ -1062,6 +1029,11 @@ namespace AmeLauncher
                             if (patch.TryGetValue("unlockAll", out var v1) && v1 is bool b1) { c.Gameplay.UnlockAll = b1; c.Gameplay.UtageRatingUnlock = b1; }
                             if (patch.TryGetValue("inifTicket", out var v2) && v2 is bool b2) c.Gameplay.InifTicket = b2;
                             if (patch.TryGetValue("infiniteFreedom", out var v3) && v3 is bool b3) c.Gameplay.InfiniteFreedomTime = b3;
+                            if (patch.TryGetValue("scoreAutoSave", out var save) && save is bool early) c.Gameplay.ScoreAutoSave = early;
+                            if (patch.TryGetValue("syncPortal", out var sync) && sync is bool vsync) {
+                                c.Display.SingularityQueueAhead = vsync;
+                                if (vsync) c.Display.SingularityTearing = null;
+                            }
                             if (patch.TryGetValue("showDecimal", out var v5) && v5 is bool b5) c.Gameplay.LevelDecimal = b5;
                             if (patch.TryGetValue("timingDisplay", out var v6) && v6 is bool b6) c.Visuals.TimingBar = b6;
                             if (patch.TryGetValue("centerReticle", out var v7) && v7 is bool b7) c.Visuals.CenterReticle = b7;
@@ -1098,11 +1070,13 @@ namespace AmeLauncher
 
                 case "plugin-toggle":
                 {
-                    string modId = ArgStr(0);
-                    string res = ModVault.Toggle(cfg, modId, game != null);
-                    PushJine(res);
+                    if (args.Length < 2 || !(args[1] is bool enabled))
+                        return new { ok = false, message = "缺少启停状态。" };
+                    if (importing || launching || !ReloadConfig())
+                        return new { ok = false, message = "正在启动、导入或读取配置，请稍后重试。" };
+                    bool applied = ModVault.SetEnabled(cfg, ArgStr(0), enabled, game != null, out string message);
                     PushState();
-                    return null;
+                    return new { ok = applied, message };
                 }
 
                 case "mod-add":

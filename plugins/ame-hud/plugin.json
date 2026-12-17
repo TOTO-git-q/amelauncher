@@ -29,7 +29,7 @@
     {
       "key": "pixelFastLate",
       "type": "bool",
-      "default": "1",
+      "default": "0",
       "defaultLabel": "使用像素 FAST/LATE 判定字"
     }
   ],

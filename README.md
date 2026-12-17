@@ -72,30 +72,30 @@ flowchart TB
 
 ---
 
-## Key Highlights
+## Architecture Summary
 
-- **零污染卡带舱（Read-Only Cartridge）**：不往游戏原盘写任何字节，不装 `MelonLoader`、不放 `version.dll / winhttp.dll` 代理；存档、配置、日志、自制谱全部隔离在启动器目录下。
-- **Project Singularity 竖屏零旋转直扫**：针对旋转竖置的 4K/1080p 屏幕，内核在守护进程 `ame_watchdog.exe` 就位后将桌面切回原生横屏扫描方向，用 `0.08ms` 整数纹素着色器完成门户直出，进入硬件 **Independent Flip**，结合局内 GC 冻结实现 **全程 `0` 掉帧（`over25 = 0, activeGc = 0`）**；任意退出或断电崩溃均自动还原桌面方向。
-- **4ms 独占 WASAPI（AudioExo）**：在 `IMMDevice::Activate` 虚表层接管渲染流，SSE2 PCM16 直写、`emptyPolls = 0`；耳机拔插或独占失效时自动按原设备标识降级恢复。
-- **AME_PULSE 1000Hz 统一外设流形**：原生支持 Maimoller（ADX HID）、SEGA IO4、9 字节串口 34 区触摸屏、Windows 多点触控极坐标 34 区映射、键盘矩阵以及 12 字节自定义位规则学习；启动器内置手台实时 34 区雷达，开局前自动让出句柄。
-- **秒跳过冗余街机自检**：跳过串口盲扫、摄像头阻塞探测、重复 11 接口拉取与多机台局域网等待，同时保留 `WaitAsset` 期间 80 路异步 Bundle 队列、并行 XML 曲库加载与私服登录握手。
-- **谱库与自制谱工作台**：内置 `SinChart`（`simai / maidata → ma2`）一键导入 ZIP / 文件夹至隔离 `A950` 曲包，支持定数筛选、B50、列表/星图双视图与 BPM 节拍器。
+- **只读卡槽挂载**：不向游戏原盘写入文件，不依赖 `MelonLoader` 或 `version.dll / winhttp.dll` 代理；存档、配置、日志、自制谱全部存放在启动器目录下。
+- **Singularity 竖屏显示门户**：在守护进程 `ame_watchdog.exe` 就位后将竖置显示器临时切回横屏原生扫描方向，由整数纹素着色器完成 90°/270° 旋转并走 DXGI Flip 交换链输出；支持前台余量充足时提前提交（可在设置中开关），进程退出或异常终止时自动还原桌面方向。
+- **WASAPI 独占音频（AudioExo）**：在 `IMMDevice::Activate` 虚表层接管渲染流，48 kHz PCM16 直写音频缓冲；设备失效时按原端点标识尝试恢复。
+- **AME_PULSE 外设输入线程**：支持 Maimoller（ADX HID）、SEGA IO4、9 字节串口 34 区触摸屏、Windows 多点触控极坐标 34 区映射、键盘矩阵与自定义位规则；启动器在游戏拉起前释放设备句柄。
+- **启动与逐曲存档**：跳过未配置串口/摄像头探测、重复接口初始化与多机台局域网等待，保留 80 路异步 Bundle 与并行 XML 曲库加载；单曲结算时串行提交 `UploadUserPlaylog` 与 `UpsertUserAll` 双回执。
+- **谱库与自制谱导入**：内置 `SinChart`（`simai / maidata → ma2`）导入 ZIP 或文件夹至隔离 `A950` 曲包，支持定数筛选、B50、列表/星图视图与节拍器。
 
 ---
 
 ## Bundled Plugins (`dist/mods`)
 
-开箱自带 7 个插件（原生 `Ame.Api` + `SinMod.Api` 兼容层，零 MelonLoader）：
+内置 7 个插件（原生 `Ame.Api` + `SinMod.Api` 兼容层）：
 
 | ID | 契约 | 说明 |
 | :--- | :--- | :--- |
-| `ngo-style` | `Ame.Api` | Windose 20 像素皮肤、开机动画、KAngel/Ame 过场与选曲界面 |
-| `ame-hud` | `Ame.Api` | 局内中心准心环、实时 FFT/KDE 像素偏差条、像素 `FAST/LATE` 与结算上屏「偏差分布」小窗 |
-| `ame-stats` | `Ame.Api` | 局内单源判定采集、双权中心（Tukey Biweight）与近 20 把本地游玩战绩记录 |
-| `hide-perfect-fx` | `Ame.Api` | 隐藏 `CRITICAL / PERFECT` 炸裂大特效，保持谱面视野干净 |
-| `partner-live2d` | `SinMod.Api` | Cubism Core 6.0 原生选曲与结算页 Live2D 动态搭档 |
+| `ngo-style` | `Ame.Api` | Windose 20 像素皮肤、开机动画、过场与选曲界面 |
+| `ame-hud` | `Ame.Api` | 局内中心准心环、实时判定偏差条与结算上屏「偏差分布」小窗 |
+| `ame-stats` | `Ame.Api` | 局内单源判定采集、双权中心（Tukey Biweight）与近 20 把本地游玩记录 |
+| `hide-perfect-fx` | `Ame.Api` | 隐藏 `CRITICAL / PERFECT` 大特效 |
+| `partner-live2d` | `SinMod.Api` | Cubism Core 6.0 选曲与结算页 Live2D 动态搭档 |
 | `ngo-plates` | `SinMod.Api` | 动态像素姓名框支持 |
-| `maimai-pet` | `SinMod.Api` | 游戏内桌宠互动叠层（`F9` 开关） |
+| `maimai-pet` | `SinMod.Api` | 游戏内桌宠叠层（`F9` 开关） |
 
 ---
 

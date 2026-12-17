@@ -28,7 +28,7 @@ namespace AmeHud
         private static IPluginContext _host;
         private static bool _showRing = true;
         private static CenterDisplayLayout _centerDisplayMode = CenterDisplayLayout.AutoWithOffsetBar;
-        private static bool _pixelFastLate = true;
+        private static bool _pixelFastLate = false;
 
         private static bool ShouldCompactCentreDisplay =>
             _showRing && (
