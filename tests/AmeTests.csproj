@@ -11,6 +11,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="desk\**" />
     <ProjectReference Include="..\launcher\AmeLauncher.csproj" />
     <ProjectReference Include="..\runtime\AmeRuntime.csproj" />
     <Reference Include="SinMod.Api">

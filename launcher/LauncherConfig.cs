@@ -1,17 +1,30 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using Ame.Packages;
 
 namespace AmeLauncher
 {
+    // DataContractJsonSerializer never runs constructors: without this a key missing from ame.json reads as false
+    // or 0 instead of its default, and the launcher would then show and save that.
+    internal static class ConfigDefaults
+    {
+        internal static void Fill<T>(T target) where T : new()
+        {
+            var fresh = new T();
+            foreach (var property in typeof(T).GetProperties())
+                if (property.CanRead && property.CanWrite) property.SetValue(target, property.GetValue(fresh));
+        }
+    }
+
     [DataContract]
     public sealed class AmeConfig : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "schemaVersion")] public int SchemaVersion { get; set; } = 1;
         [DataMember(Name = "cartridgePath")] public string CartridgePath { get; set; } = "";
         [DataMember(Name = "network")]       public AmeNetwork Network { get; set; } = new AmeNetwork();
@@ -30,6 +43,7 @@ namespace AmeLauncher
     public sealed class AmeChannelProfile : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "id")]      public string Id { get; set; } = "";
         [DataMember(Name = "name")]    public string Name { get; set; } = "";
         [DataMember(Name = "mode")]    public string Mode { get; set; } = "online";
@@ -42,15 +56,16 @@ namespace AmeLauncher
     public sealed class AmeNetwork : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "mode", EmitDefaultValue = false)] public string Mode { get; set; } = "online";
         [DataMember(Name = "server")]     public string Server { get; set; } = "play.mumur.net";
         [DataMember(Name = "aimeDb")]     public string AimeDb { get; set; } = "aime.mumur.net";
         [DataMember(Name = "keychip")]    public string Keychip { get; set; } = "";
         [DataMember(Name = "subnet")]     public string Subnet { get; set; } = "192.168.172.0";
         [DataMember(Name = "platformId")] public string PlatformId { get; set; } = "ACA2-99A00000206";
-        [DataMember(Name = "serialNo")]   public string SerialNo { get; set; } = "ACAE01A99999999";
         [DataMember(Name = "region")]     public int Region { get; set; } = 1;
         [DataMember(Name = "useHttps")]   public bool UseHttps { get; set; }
+        [DataMember(Name = "loginLanes")] public int LoginLanes { get; set; } = 4;
         [DataMember(Name = "primaryOnline", EmitDefaultValue = false)] public AmeChannelProfile PrimaryOnline { get; set; }
         [DataMember(Name = "activeProfile", EmitDefaultValue = false)] public string ActiveProfile { get; set; }
         [DataMember(Name = "profiles", EmitDefaultValue = false)]      public List<AmeChannelProfile> Profiles { get; set; }
@@ -60,6 +75,7 @@ namespace AmeLauncher
     public sealed class AmeCard : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "name")]       public string Name { get; set; } = "";
         [DataMember(Name = "accessCode")] public string AccessCode { get; set; } = "";
     }
@@ -68,14 +84,17 @@ namespace AmeLauncher
     public sealed class AmeAime : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "activeCard")] public string ActiveCard { get; set; } = "Main";
         [DataMember(Name = "cards")]      public List<AmeCard> Cards { get; set; } = new List<AmeCard>();
+        [DataMember(Name = "readerDll")]  public string ReaderDll { get; set; } = "hinata.dll";
     }
 
     [DataContract]
     public sealed class AmeDisplay : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "monitorIndex")]   public int MonitorIndex { get; set; } = 1;
         [DataMember(Name = "width")]          public int Width { get; set; } = 1080;
         [DataMember(Name = "height")]         public int Height { get; set; } = 1920;
@@ -98,31 +117,34 @@ namespace AmeLauncher
     public sealed class AmeAudio : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "mode", EmitDefaultValue = false)] public string Mode { get; set; }
         [DataMember(Name = "exclusiveWasapi")] public bool ExclusiveWasapi { get; set; } = true;
         [DataMember(Name = "bufferMs")]        public int BufferMs { get; set; } = 4;
-        internal string SessionFormat(TopologySnapshotDto topology)
-        {
-            if (string.Equals(Mode,"off",StringComparison.OrdinalIgnoreCase)) return "off";
-            bool exclusive = string.IsNullOrWhiteSpace(Mode) ? ExclusiveWasapi :
-                string.Equals(Mode,"exclusive",StringComparison.OrdinalIgnoreCase);
-            return topology?.Output?.OutputFormat(exclusive) ?? "shared";
-        }
+        [DataMember(Name = "criServerHz")]     public int CriServerHz { get; set; } = 480;
+        /// <summary>Whether the game asks for the device alone. A mode set by hand wins over the switch.</summary>
+        internal bool Exclusive => string.IsNullOrWhiteSpace(Mode) ? ExclusiveWasapi : string.Equals(Mode,"exclusive",StringComparison.OrdinalIgnoreCase);
+        internal string SessionFormat(TopologySnapshotDto topology) =>
+            string.Equals(Mode,"off",StringComparison.OrdinalIgnoreCase) ? "off" : topology?.Output?.OutputFormat(Exclusive) ?? "shared";
     }
 
     [DataContract]
     public sealed class AmeTiming : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "adjustOffsetFrames")] public float AdjustOffsetFrames { get; set; } = 0f;
         [DataMember(Name = "judgeOffsetFrames")]  public float JudgeOffsetFrames { get; set; } = 0f;
         [DataMember(Name = "touchOffsetMs")]      public float TouchOffsetMs { get; set; } = 0f;
+        [DataMember(Name = "musicLock")]          public bool MusicLock { get; set; } = true;
+        [DataMember(Name = "answerOnTime")]       public bool AnswerOnTime { get; set; } = true;
     }
 
     [DataContract]
     public sealed class AmeGameplay : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "infiniteTime")]        public bool InfiniteTime { get; set; } = true;
         [DataMember(Name = "infiniteFreedomTime")] public bool InfiniteFreedomTime { get; set; } = true;
         [DataMember(Name = "freedomTimeSeconds")]  public int FreedomTimeSeconds { get; set; } = 600;
@@ -136,10 +158,9 @@ namespace AmeLauncher
         [DataMember(Name = "categoryInput", EmitDefaultValue = false)] public string CategoryInput { get; set; }
         [DataMember(Name = "photoMode", EmitDefaultValue = false)] public string PhotoMode { get; set; }
         [DataMember(Name = "scoreAutoSave")]       public bool ScoreAutoSave { get; set; } = true;
+        [DataMember(Name = "scoreCarryOver")]      public bool ScoreCarryOver { get; set; } = true;
+        [DataMember(Name = "offlineScores")]       public bool OfflineScores { get; set; } = true;
         [DataMember(Name = "levelDecimal")]        public bool LevelDecimal { get; set; } = true;
-        [DataMember(Name = "flipCardDetails")]     public bool FlipCardDetails { get; set; } = true;
-        [DataMember(Name = "chartFilter", EmitDefaultValue = false)] public string ChartFilter { get; set; } = "all";
-        [DataMember(Name = "quickSwipe")]          public bool QuickSwipe { get; set; } = true;
         [DataMember(Name = "answerSoundOffsetMs")] public float AnswerSoundOffsetMs { get; set; } = 0f;
         [DataMember(Name = "lockCredits")]         public int LockCredits { get; set; } = 22;
         [DataMember(Name = "freeplay")]            public bool Freeplay { get; set; } = false;
@@ -149,17 +170,18 @@ namespace AmeLauncher
     public sealed class AmeVisuals : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "centerReticle")]    public bool CenterReticle { get; set; } = true;
         [DataMember(Name = "timingBar")]        public bool TimingBar { get; set; } = true;
         [DataMember(Name = "statusStrip")]      public bool StatusStrip { get; set; } = true;
         [DataMember(Name = "disableMask")]      public bool DisableMask { get; set; } = false;
-        [DataMember(Name = "pixelLaundryBoot")] public bool PixelLaundryBoot { get; set; } = false;
     }
 
     [DataContract]
     public sealed class AmePulseRuleDto : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "label")]      public string Label { get; set; } = "";
         [DataMember(Name = "vid")]        public int Vid { get; set; }
         [DataMember(Name = "pid")]        public int Pid { get; set; }
@@ -174,13 +196,11 @@ namespace AmeLauncher
     public sealed class AmePulseConfig : IExtensibleDataObject
     {
         public ExtensionDataObject ExtensionData { get; set; }
-        [DataMember(Name = "controllerKind", EmitDefaultValue = false)] public string ControllerKind { get; set; } = "auto";
+        [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "ledSync")]         public bool LedSync { get; set; } = true;
-        [DataMember(Name = "fn1Action", EmitDefaultValue = false)] public string Fn1Action { get; set; } = "menu.toggle";
+        [DataMember(Name = "fn1Action", EmitDefaultValue = false)] public string Fn1Action { get; set; } = "none";
         [DataMember(Name = "fn2Action", EmitDefaultValue = false)] public string Fn2Action { get; set; } = "none";
         [DataMember(Name = "fn3Action", EmitDefaultValue = false)] public string Fn3Action { get; set; } = "none";
-        [DataMember(Name = "touchSensitivity", EmitDefaultValue = false)] public int TouchSensitivity { get; set; }
-        [DataMember(Name = "zoneSensitivity", EmitDefaultValue = false)]  public Dictionary<string, int> ZoneSensitivity { get; set; }
         [DataMember(Name = "driverToolPath", EmitDefaultValue = false)]   public string DriverToolPath { get; set; }
         [DataMember(Name = "keyboardMatrix")]  public bool KeyboardMatrix { get; set; } = true;
         [DataMember(Name = "polarTouch")]      public bool PolarTouch { get; set; } = true;
@@ -241,30 +261,8 @@ namespace AmeLauncher
             UseSimpleDictionaryFormat = true
         };
 
-        public static AmeConfig LoadChecked(string path)
-        {
-            if (!File.Exists(path)) return Load(path);
-            var cfg=FromJson(File.ReadAllText(path,Encoding.UTF8));
-            if (cfg==null) throw new InvalidDataException("配置为空。");
-            return cfg;
-        }
-
-        public static AmeConfig Load(string path)
-        {
-            AmeConfig cfg = null;
-            try
-            {
-                if (File.Exists(path))
-                {
-                    using (var fs = File.OpenRead(path))
-                        cfg = new DataContractJsonSerializer(typeof(AmeConfig), Settings).ReadObject(fs) as AmeConfig;
-                }
-            }
-            catch { }
-            if (cfg == null) cfg = new AmeConfig();
-            Normalize(cfg);
-            return cfg;
-        }
+        /// <summary>The settings in the file, or the defaults when there is no file. Throws when it cannot be read.</summary>
+        public static AmeConfig LoadChecked(string path) => FromJson(File.Exists(path) ? File.ReadAllText(path, Encoding.UTF8) : "{}");
 
         public static string ToJson(object obj)
         {
@@ -285,22 +283,45 @@ namespace AmeLauncher
             }
         }
 
+        /// <summary>
+        /// Applies a change to the settings as the file has them now and writes only the keys it changed. A running
+        /// game saves to the same file; its settings, and keys this launcher does not know, stay as they are.
+        /// </summary>
+        public static AmeConfig Change(string path, Action<AmeConfig> change)
+        {
+            AmeConfig cfg = null;
+            ModPreferences.Update(path, root =>
+            {
+                bool created = root.Count == 0;
+                cfg = FromJson(AmeJson.Write(root));
+                var before = created ? new JsonObject() : Tree(cfg);
+                change(cfg);
+                Normalize(cfg);
+                Patch(root, before, Tree(cfg));
+            });
+            return cfg;
+        }
+
+        /// <summary>Writes every setting of <paramref name="cfg"/>; keys this launcher does not know stay.</summary>
         public static void Save(string path, AmeConfig cfg)
         {
             Normalize(cfg);
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            string json = ToJson(cfg);
-            string tmp = $"{path}.{Process.GetCurrentProcess().Id}.{Guid.NewGuid():N}.tmp";
-            try
+            ModPreferences.Update(path, root => Patch(root, new JsonObject(), Tree(cfg)));
+        }
+
+        private static JsonObject Tree(AmeConfig cfg) => (JsonObject)AmeJson.Parse(ToJson(cfg));
+
+        private static void Patch(JsonObject file, JsonObject before, JsonObject after)
+        {
+            foreach (var item in after.Items)
             {
-                File.WriteAllText(tmp, json, new UTF8Encoding(false));
-                if (File.Exists(path)) File.Replace(tmp, path, null, true);
-                else File.Move(tmp, path);
+                bool had = before.TryGet(item.Key, out object was);
+                if (had && AmeJson.WriteLine(was) == AmeJson.WriteLine(item.Value)) continue;
+                if (item.Value is JsonObject section) Patch(file.GetOrAddObject(item.Key, true), was as JsonObject ?? new JsonObject(), section);
+                else file.Set(item.Key, item.Value, true);
             }
-            finally
-            {
-                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-            }
+            foreach (var item in before.Items)
+                if (!after.TryGet(item.Key, out _)) file.Remove(item.Key, true);
         }
 
         private static void Normalize(AmeConfig cfg)

@@ -5,13 +5,12 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
-using System.Security.Cryptography;
-using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
+using Ame.Packages;
 
 namespace AmeLauncher
 {
@@ -20,34 +19,37 @@ namespace AmeLauncher
         private readonly WebView2 web = new WebView2 { Dock = DockStyle.Fill, AllowExternalDrop = true };
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
         private readonly Timer pulseTimer = new Timer { Interval = 16 };
+        private readonly Timer gameTimer = new Timer { Interval = 2000 };
         private AmeConfig cfg;
+        private DateTime configStamp;
         private TopologySnapshotDto topology;
         private CartridgeInfoDto cart;
         private MusicLibrary library;
         private object[] cachedChartDtos = Array.Empty<object>();
         private object[] cachedPackDtos = Array.Empty<object>();
         private Process game;
-        private bool launching, importing, scanning;
+        private RunningMods live;
+        private bool launching, importing, scanning, stopping;
         private string busyLabel;
         private int? busyPct;
         private string stageText = "运行中";
-        private int generation, displayRevision;
+        private int generation, machineRevision, reachRevision;
         private string controller = "";
-        private bool netReachable = true;
-        private string[] playback = PlaybackReport.Load();
+        /// <summary>Milliseconds to the game server and the card server, -1 for no answer; null while nobody has asked yet.</summary>
+        private int[] reach;
+        private DateTime reachAt;
 
-        // First-time setup wizard transient state
-        private string pendingSetupSource;
-        private string pendingSetupKind;
+        // First-time setup: the folder picked but not confirmed yet, then the account page.
+        private CartridgeInfoDto pending;
         private bool setupNeedAccount;
-        private bool setupDismissed;
 
         // Live controller test tracking
         private ulong lastPulseTouch = ulong.MaxValue;
         private uint lastPulseBtn = uint.MaxValue;
 
-        // JINE actionable toast callbacks
-        private readonly Dictionary<string, Action<int>> jineCallbacks = new Dictionary<string, Action<int>>();
+        // The buttons of the message on screen. There is one message at a time.
+        private string offerId;
+        private Action[] offer = Array.Empty<Action>();
 
         private const string Home = "https://ame.deck/index.html";
 
@@ -55,21 +57,24 @@ namespace AmeLauncher
         {
             SetupFrame();
             Controls.Add(web);
+            configStamp = ConfigStamp();
             cfg = ConfigStore.LoadChecked(LauncherPaths.ConfigPath);
             cart = TopologyProbe.InspectCartridge(cfg.CartridgePath);
             pulseTimer.Tick += (_, __) => PollLiveController();
+            gameTimer.Tick += (_, __) => WatchGame();
 
             Load += async (_, __) => await Initialize();
+            Activated += (_, __) => CatchUp();
             FormClosing += (_, e) =>
             {
                 if (e.CloseReason == CloseReason.UserClosing && (importing || (launching && game == null)))
                 {
                     e.Cancel = true;
-                    PushJine(importing ? "正在导入曲谱或插件，请稍候再关闭。" : "正在拉起游戏，请稍候。");
+                    PushJine(importing ? "还在导入，等它完成再关。" : "游戏正在启动，等一下再关。");
                     return;
                 }
-                pulseTimer.Stop();
                 pulseTimer.Dispose();
+                gameTimer.Dispose();
                 StoreFrame();
                 if (game == null) PulseHost.ReleaseHardwareForGame();
             };
@@ -133,33 +138,22 @@ namespace AmeLauncher
             Push("busy", string.IsNullOrEmpty(label) ? null : (object)new { label, pct });
         }
 
-        private void PushJine(string text, params (string Label, string Act, string Arg, Action Run)[] actions)
+        private void PushJine(string text, params (string Label, Action Run)[] actions)
         {
             if (string.IsNullOrWhiteSpace(text)) return;
-            string id = "j-" + Guid.NewGuid().ToString("N").Substring(0, 8);
-            if (actions != null && actions.Length > 0)
-            {
-                jineCallbacks[id] = idx =>
-                {
-                    if (idx >= 0 && idx < actions.Length) actions[idx].Run?.Invoke();
-                };
-            }
-            Push("jine", new
-            {
-                id,
-                text,
-                actions = (actions ?? Array.Empty<(string, string, string, Action)>())
-                    .Select(a => new { label = a.Label, act = a.Act ?? "run", arg = a.Arg })
-                    .ToArray()
-            });
+            offerId = "j-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            offer = actions.Select(a => a.Run).ToArray();
+            Push("jine", new { id = offerId, text, actions = actions.Select(a => a.Label).ToArray() });
         }
+
+        // ---- settings
+
+        private static DateTime ConfigStamp() => File.GetLastWriteTimeUtc(LauncherPaths.ConfigPath);
 
         private void Save(Action<AmeConfig> change, bool push = true)
         {
-            var next = ConfigStore.FromJson(ConfigStore.ToJson(cfg));
-            change(next);
-            ConfigStore.Save(LauncherPaths.ConfigPath, next);
-            cfg = next;
+            cfg = ConfigStore.Change(LauncherPaths.ConfigPath, change);
+            configStamp = ConfigStamp();
             if (push) PushState();
         }
 
@@ -167,291 +161,87 @@ namespace AmeLauncher
         {
             try
             {
+                var stamp = ConfigStamp();
                 cfg = ConfigStore.LoadChecked(LauncherPaths.ConfigPath);
+                configStamp = stamp;
                 var next = TopologyProbe.InspectCartridge(cfg.CartridgePath);
-                if (!string.Equals(next.PackagePath, cart.PackagePath, StringComparison.OrdinalIgnoreCase) || next.Valid != cart.Valid)
-                {
-                    cart = next;
-                    library = null;
-                    cachedChartDtos = Array.Empty<object>();
-                    cachedPackDtos = Array.Empty<object>();
-                    PlayerCareer.Invalidate();
-                }
+                if (!string.Equals(next.PackagePath, cart.PackagePath, StringComparison.OrdinalIgnoreCase) || next.Valid != cart.Valid) Seat(next);
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
-                PushJine("暂时无法读取设置文件 ame.json，已保留原文件。");
+                LauncherLog.Write("[settings] " + ex);
+                PushJine("暂时读不了设置文件 ame.json，原文件没有动。");
                 return false;
             }
         }
 
-        private async void DisplayChanged()
+        /// <summary>Another game folder. Its songs are read again by whoever calls this.</summary>
+        private void Seat(CartridgeInfoDto next)
+        {
+            cart = next;
+            generation++;
+            scanning = false;
+            library = null;
+            songs = new Dictionary<int, Track>();
+            cachedChartDtos = cachedPackDtos = Array.Empty<object>();
+            PushLibrary();
+        }
+
+        /// <summary>
+        /// Back in front: the game or a text editor may have saved the settings, and by now Windows may play through
+        /// another device or the server may be gone.
+        /// </summary>
+        private void CatchUp()
+        {
+            if (topology == null || importing || launching && game == null) return;
+            if (ConfigStamp() != configStamp && ReloadConfig())
+            {
+                PushState();
+                Push("config", null);
+                if (cart.Valid && library == null && !scanning) _ = ScanLibraryAsync();
+                _ = ReachAsync();
+            }
+            else if (DateTime.UtcNow - reachAt > TimeSpan.FromMinutes(5)) _ = ReachAsync(quiet: true);
+            MachineChanged();
+        }
+
+        // ---- screens, sound and controllers
+
+        /// <summary>A screen, sound device or controller came or went. Windows tells several times for one plug.</summary>
+        private async void MachineChanged()
         {
             if (launching || topology == null || IsDisposed || Disposing) return;
-            int revision = ++displayRevision;
+            int revision = ++machineRevision;
             await Task.Delay(500);
-            if (revision != displayRevision || launching || IsDisposed || Disposing || !IsHandleCreated) return;
-            try { topology = TopologyProbe.Probe(); PushState(); }
-            catch { }
+            if (revision != machineRevision || launching || IsDisposed || Disposing || !IsHandleCreated) return;
+            try { await RefreshMachineAsync(); }
+            catch (Exception ex) { LauncherLog.Write("[devices] " + ex); }
         }
 
-        private object BuildChecks()
+        private async Task RefreshMachineAsync()
         {
-            bool offline = string.Equals(cfg.Network.Mode, "offline", StringComparison.OrdinalIgnoreCase);
-            bool hasPad = !string.IsNullOrEmpty(controller);
-            bool hasSerialTouch = !string.IsNullOrWhiteSpace(cfg.Pulse?.SerialTouchPort);
-            bool touchOk = hasPad || cfg.Pulse?.PolarTouch == true || hasSerialTouch;
-            bool audioBt = topology?.AudioIsBluetooth == true;
-            string audioName = topology?.AudioDevice ?? "默认音频输出";
-            int audioRate = topology?.Output?.sampleRate ?? 48000;
-            bool staleSinmai = game == null && Process.GetProcessesByName("Sinmai").Select(p => { p.Dispose(); return true; }).Any();
-
-            return new
-            {
-                controller = hasPad ? "ok" : "none",
-                controllerName = controller,
-                touch = touchOk ? "ok" : "none",
-                touchPort = cfg.Pulse?.SerialTouchPort ?? "",
-                network = offline ? "ok" : (netReachable ? "ok" : "bad"),
-                offlineMode = offline,
-                server = cfg.Network.Server,
-                audio = string.IsNullOrEmpty(audioName) ? "none" : "ok",
-                audioName,
-                audioSampleRate = audioRate,
-                audioBluetooth = audioBt,
-                port19874Busy = staleSinmai
-            };
+            int revision = ++machineRevision;
+            var now = await Task.Run(() => TopologyProbe.Probe());
+            if (revision != machineRevision || launching && game == null) return;
+            TakeMachine(now);
+            PushState();
         }
 
-        private object BuildProfilesDto()
+        private void TakeMachine(TopologySnapshotDto now)
         {
-            var items = new List<object>();
-            var custom = cfg.Network.Profiles ?? new List<AmeChannelProfile>();
-            string primaryServer = cfg.Network.PrimaryOnline?.Server ?? cfg.Network.Server;
-            if (string.IsNullOrWhiteSpace(primaryServer)) primaryServer = "play.mumur.net";
-
-            items.Add(new
-            {
-                id = "online",
-                name = $"联网 · {primaryServer}",
-                mode = "online",
-                server = primaryServer
-            });
-            items.Add(new
-            {
-                id = "offline",
-                name = "离线 · 本地游客",
-                mode = "offline",
-                server = primaryServer
-            });
-
-            foreach (var p in custom)
-            {
-                if (p == null || string.IsNullOrWhiteSpace(p.Id)) continue;
-                items.Add(new
-                {
-                    id = p.Id,
-                    name = string.IsNullOrWhiteSpace(p.Name) ? p.Server : $"{p.Name} · {p.Server}",
-                    mode = string.IsNullOrWhiteSpace(p.Mode) ? "online" : p.Mode,
-                    server = p.Server ?? ""
-                });
-            }
-
-            string activeId = ChannelProfiles.Find(cfg.Network, cfg.Network.ActiveProfile)?.Id ??
-                (string.Equals(cfg.Network.Mode, "offline", StringComparison.OrdinalIgnoreCase) ? "offline" : "online");
-            return new { activeId, items = items.ToArray() };
+            topology = now;
+            controller = now.PulseControllers > 0 ? now.PulseSummary : "";
         }
 
-        private object BuildExoskeletonDto()
+        // ---- a running game
+
+        /// <summary>What the game reports while it runs: which plugins are on and the scores it wrote down.</summary>
+        private void WatchGame()
         {
-            bool enabled = cfg.Display.ExoskeletonV6;
-            var mon = TopologyProbe.Pick(cfg.Display, topology);
-            bool singularity = enabled && cfg.Display.Singularity && (mon == null || mon.IsPortrait);
-            bool btSafe = topology?.AudioIsBluetooth == true ||
-                          string.Equals(cfg.Audio.Mode, "off", StringComparison.OrdinalIgnoreCase) ||
-                          !cfg.Audio.ExclusiveWasapi;
-            string kernelSha = "";
-            try
-            {
-                string kp = Path.Combine(LauncherPaths.RuntimeDir, "ame_kernel.dll");
-                if (File.Exists(kp))
-                {
-                    using (var sha = SHA256.Create())
-                        kernelSha = BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(kp)), 0, 6).Replace("-", "").ToLowerInvariant();
-                }
-            }
-            catch { }
-
-            string summary = mon != null
-                ? $"屏幕 {mon.Index} ({mon.Width}×{mon.Height}@{mon.Hz}Hz) · {(singularity ? "Singularity 竖屏直扫" : "DirectFlip")} · {(btSafe ? "共享音频" : $"{cfg.Audio.BufferMs}ms 独占 DMA")}"
-                : "自动匹配最佳显示器";
-
-            return new
-            {
-                enabled,
-                version = "P8",
-                sha256 = kernelSha,
-                singularity,
-                audioMode = btSafe ? "off" : "exclusive",
-                audioBufferMs = cfg.Audio.BufferMs > 0 ? cfg.Audio.BufferMs : 4,
-                summary
-            };
-        }
-
-        private object BuildState()
-        {
-            var catalog = ModVault.Catalog(cfg);
-            var displays = (topology?.Monitors ?? new List<MonitorInfoDto>())
-                .Select(m => new { n = m.Index, w = m.Width, h = m.Height, hz = m.Hz, primary = m.Primary, deviceName = m.DeviceName })
-                .ToArray();
-
-            string monSetting = "auto";
-            if (!string.IsNullOrWhiteSpace(cfg.Display.TargetDisplay) && topology?.Monitors != null)
-            {
-                var exact = topology.Monitors.FirstOrDefault(m =>
-                    string.Equals(m.DeviceName, cfg.Display.TargetDisplay, StringComparison.OrdinalIgnoreCase));
-                if (exact != null) monSetting = exact.Index.ToString();
-            }
-            else if (cfg.Display.MonitorIndex > 0)
-            {
-                monSetting = cfg.Display.MonitorIndex.ToString();
-            }
-
-            string winMode = string.Equals(cfg.Display.Pacer, "native", StringComparison.OrdinalIgnoreCase) ? "keep"
-                : (!cfg.Display.Singularity && string.Equals(cfg.Display.Pacer, "waitable", StringComparison.OrdinalIgnoreCase)) ? "window"
-                : "fill";
-
-            bool setupDone = setupDismissed || cart.Valid;
-            object pendingObj = pendingSetupSource == null ? null : new { source = pendingSetupSource, kind = pendingSetupKind ?? "dir" };
-
-            var plugins = catalog.All.Select(m => new
-            {
-                id = m.Id,
-                name = m.Spec.Name ?? m.Id,
-                version = $"v{m.Spec.Version ?? "1.0.0"} · {(m.Spec.Native ? "原生 Ame.Api" : "兼容层")}" +
-                          (string.IsNullOrEmpty(m.Problem) ? "" : $" · {m.Problem}"),
-                enabled = m.Enabled,
-                canToggle = m.Spec.CanToggle
-            }).ToArray();
-
-            return new
-            {
-                version = "P8",
-                setupDone,
-                pending = pendingObj,
-                needAccount = setupNeedAccount,
-                busy = string.IsNullOrEmpty(busyLabel) ? null : (object)new { label = busyLabel, pct = busyPct },
-                running = game != null || launching,
-                stage = stageText,
-                game = cart.Valid ? new
-                {
-                    version = "SDEZ 1.70",
-                    root = cart.PackagePath,
-                    optionPacks = cart.OptionPackCount
-                } : null,
-                player = cart.Valid ? PlayerCareer.Read(cart.PackagePath, cfg) : null,
-                profiles = BuildProfilesDto(),
-                checks = BuildChecks(),
-                charts = cachedChartDtos,
-                packs = cachedPackDtos,
-                plugins,
-                mods = Array.Empty<object>(),
-                displays,
-                settings = new
-                {
-                    monitor = monSetting,
-                    window = winMode,
-                    boost = cfg.Display.RtBoost != false,
-                    exoskeleton = cfg.Display.ExoskeletonV6
-                },
-                exoskeleton = BuildExoskeletonDto(),
-                mcp = new
-                {
-                    running = true,
-                    url = $"\"{LauncherSystemTools.McpCommandPath}\" --mcp"
-                }
-            };
-        }
-
-        private object BuildPureSettingsDto()
-        {
-            string curCode = PlayerCareer.ResolveActiveAccessCode(cart.PackagePath, cfg) ?? "";
-            var cards = (cfg.Aime?.Cards ?? new List<AmeCard>())
-                .Where(c => c != null && !string.IsNullOrWhiteSpace(c.AccessCode))
-                .Select(c => new
-                {
-                    name = string.IsNullOrWhiteSpace(c.Name) ? ("Card " + c.AccessCode.Substring(Math.Max(0, c.AccessCode.Length - 4))) : c.Name,
-                    code = c.AccessCode.Trim()
-                })
-                .ToArray();
-
-            return new
-            {
-                available = true,
-                unlockAll = cfg.Gameplay.UnlockAll,
-                inifTicket = cfg.Gameplay.InifTicket,
-                infiniteFreedom = cfg.Gameplay.InfiniteFreedomTime,
-                scoreAutoSave = cfg.Gameplay.ScoreAutoSave,
-                syncPortal = cfg.Display.SingularityTearing != false && (cfg.Display.SingularityQueueAhead ?? !cfg.Display.SingularityTearing.HasValue),
-                showDecimal = cfg.Gameplay.LevelDecimal,
-                timingDisplay = cfg.Visuals.TimingBar,
-                centerReticle = cfg.Visuals.CenterReticle,
-                statusHudStart = cfg.Visuals.StatusStrip,
-                disableMask = cfg.Visuals.DisableMask,
-                touchOffsetMs = cfg.Timing.TouchOffsetMs,
-                currentCard = curCode,
-                aimeCards = cards
-            };
-        }
-
-        private object BuildAccountDto()
-        {
-            string code = PlayerCareer.ResolveActiveAccessCode(cart.PackagePath, cfg) ?? "";
-            string key = cfg.Network?.Keychip ?? "";
-            return new
-            {
-                server = cfg.Network?.Server ?? "play.mumur.net",
-                keychip = key,
-                keychipValid = LauncherSystemTools.IsValidKeychip(key),
-                card = code,
-                cardValid = LauncherSystemTools.IsValidCard(code),
-                oldCard = ""
-            };
-        }
-
-        private object BuildControllerDto()
-        {
-            string kind = LauncherSystemTools.DetectControllerKind(cfg, topology);
-            var zones = cfg.Pulse.ZoneSensitivity ?? new Dictionary<string, int>();
-            var fnActions = new[]
-            {
-                new { id = "none", label = "原生直通（不拦截）" },
-                new { id = "pet.toggle", label = "桌宠显示开关 (maimai-pet)" },
-            };
-            string fn1 = string.IsNullOrWhiteSpace(cfg.Pulse.Fn1Action) ? "none" : cfg.Pulse.Fn1Action;
-            string fn2 = string.IsNullOrWhiteSpace(cfg.Pulse.Fn2Action) ? "none" : cfg.Pulse.Fn2Action;
-            string fn3 = string.IsNullOrWhiteSpace(cfg.Pulse.Fn3Action) ? "none" : cfg.Pulse.Fn3Action;
-
-            return new
-            {
-                kind,
-                singlePlayer = cfg.Display.SinglePlayer,
-                sensitivity = zones.Values.Any(v => v != 0) ? (object)"custom" : cfg.Pulse.TouchSensitivity,
-                sensZones = new Dictionary<string, int>
-                {
-                    ["A"] = zones.TryGetValue("A", out int a) ? a : 0,
-                    ["B"] = zones.TryGetValue("B", out int b) ? b : 0,
-                    ["C"] = zones.TryGetValue("C", out int c) ? c : 0,
-                    ["D"] = zones.TryGetValue("D", out int d) ? d : 0,
-                    ["E"] = zones.TryGetValue("E", out int e) ? e : 0,
-                },
-                judgeA = cfg.Timing.AdjustOffsetFrames,
-                judgeB = cfg.Timing.JudgeOffsetFrames,
-                ledOn = cfg.Pulse.LedSync,
-                fnActions,
-                fnKeys = new[] { "system.select", fn1, fn2, fn3 }
-            };
+            if (game == null) return;
+            if (live != null && live.Poll()) PushState();
+            if (PlayerCareer.Book.Version() != scoreVersion) _ = PushScoresAsync();
         }
 
         private void PollLiveController()
@@ -500,8 +290,9 @@ namespace AmeLauncher
             }
             catch (Exception ex)
             {
+                LauncherLog.Write("[page] " + ex);
                 if (rpcId != 0) Reply(rpcId, false, null, ex.Message);
-                else PushJine("操作未完成：" + ex.Message);
+                else PushJine("没有完成：" + ex.Message);
             }
         }
 
@@ -520,140 +311,119 @@ namespace AmeLauncher
                     return null;
 
                 case "ui-error":
+                    LauncherLog.Write("[script] " + ArgStr(0));
                     return null;
 
                 case "state":
                     if (topology == null)
                     {
                         PulseHost.SyncRulesToKernel(cfg.Pulse);
-                        topology = TopologyProbe.Probe();
-                        controller = topology.PulseControllers > 0 ? topology.PulseSummary : "";
-                        _ = ProbeNetworkQuietAsync();
+                        TakeMachine(TopologyProbe.Probe());
+                        _ = ReachAsync();
+                        _ = StartBookAsync();
                         if (cart.Valid && library == null && !scanning) _ = ScanLibraryAsync();
                     }
+                    else PushLibrary();
                     return BuildState();
 
                 case "jine-action":
-                    string jid = ArgStr(0);
-                    int jidx = args.Length > 1 && args[1] != null ? Convert.ToInt32(args[1]) : 0;
-                    if (jineCallbacks.TryGetValue(jid, out var cb))
-                    {
-                        jineCallbacks.Remove(jid);
-                        cb?.Invoke(jidx);
-                    }
+                {
+                    int choice = args.Length > 1 && args[1] != null ? Convert.ToInt32(args[1]) : 0;
+                    if (ArgStr(0) != offerId || choice < 0 || choice >= offer.Length) return null;
+                    var run = offer[choice];
+                    offer = Array.Empty<Action>();
+                    run();
                     return null;
+                }
 
                 case "open-folder":
+                {
                     string kind = ArgStr(0);
-                    string targetDir = kind == "logs" ? LauncherPaths.LogsDir
-                        : kind == "charts" ? MusicLibrary.Pack
+                    string folder = kind == "logs" ? LocalStore.DirectoryFor("logs") : kind == "charts" ? MusicLibrary.Pack
                         : cart.Valid ? cart.PackagePath : LauncherPaths.DistRoot;
-                    if (kind == "charts") Directory.CreateDirectory(targetDir);
-                    if (Directory.Exists(targetDir))
-                        Process.Start(new ProcessStartInfo("explorer.exe", "\"" + targetDir + "\"") { UseShellExecute = true });
-                    else
-                        PushJine("找不到目标文件夹：" + targetDir);
+                    if (kind == "charts") Directory.CreateDirectory(folder);
+                    OpenFolder(folder);
                     return null;
-
-                case "open-logs":
-                    Directory.CreateDirectory(LauncherPaths.LogsDir);
-                    Process.Start(new ProcessStartInfo("explorer.exe", "\"" + LauncherPaths.LogsDir + "\"") { UseShellExecute = true });
-                    return null;
-
-                case "open-deernet-register":
-                    LauncherSystemTools.OpenDeerNetRegister();
-                    return null;
-
-                case "deernet-keychip":
-                    return await LauncherSystemTools.FetchDeerNetKeychipAsync(t => PushJine(t));
+                }
 
                 case "random-card":
                     return LauncherSystemTools.GenerateRandomCard();
 
                 case "account-get":
-                    return BuildAccountDto();
+                    return BuildAccount();
 
                 case "account-set":
                 {
+                    if (game != null || launching) return new { ok = false, error = "先退出游戏，再改账号。" };
                     var d = ArgDict(0);
-                    string srv = d != null && d.TryGetValue("server", out var sv) ? sv?.ToString()?.Trim() : "";
-                    string key = d != null && d.TryGetValue("keychip", out var kv) ? kv?.ToString()?.Trim() : "";
-                    string card = d != null && d.TryGetValue("card", out var cv) ? cv?.ToString()?.Trim() : "";
-                    if (!string.IsNullOrEmpty(key) && !LauncherSystemTools.IsValidKeychip(key))
-                        return new { ok = false, why = "keychip" };
-                    if (!string.IsNullOrEmpty(card) && !LauncherSystemTools.IsValidCard(card))
-                        return new { ok = false, why = "card" };
-
-                    Save(c =>
-                    {
-                        ChannelProfiles.UpdateAccount(c.Network, srv, key);
-                        if (!string.IsNullOrEmpty(card))
-                        {
-                            UpsertCardInConfig(c, string.IsNullOrWhiteSpace(c.Aime.ActiveCard) ? "Main" : c.Aime.ActiveCard, card, true);
-                        }
-                    });
-                    _ = ProbeNetworkQuietAsync();
+                    string server = Field(d, "server"), aimeDb = Field(d, "aimeDb"), key = Field(d, "keychip");
+                    if (key.Length != 0 && !LauncherSystemTools.IsValidKeychip(key)) return new { ok = false, error = BadKeychip };
+                    Save(c => ChannelProfiles.UpdateAccount(c.Network, server, aimeDb, key));
+                    _ = ReachAsync();
                     return new { ok = true };
                 }
 
                 case "profile-select":
                 {
-                    if (game != null || launching) return new { ok = false, error = "请在游戏退出后切换渠道。" };
+                    if (game != null || launching) return new { ok = false, error = "先退出游戏，再切换渠道。" };
                     string pid = ArgStr(0);
                     if (pid != "online" && pid != "offline" && ChannelProfiles.Find(cfg.Network, pid) == null)
                         return new { ok = false, error = "找不到这个渠道。" };
-                    Save(c => ChannelProfiles.Select(c.Network, pid), push: false);
-                    PlayerCareer.Invalidate();
-                    PushState();
-                    _ = ProbeNetworkQuietAsync();
+                    Save(c => ChannelProfiles.Select(c.Network, pid));
+                    _ = ReachAsync();
                     return new { ok = true };
                 }
 
                 case "profile-save":
                 {
+                    if (game != null || launching) return new { ok = false, error = "先退出游戏，再添加渠道。" };
                     var d = ArgDict(0);
-                    string id = d != null && d.TryGetValue("id", out var iv) ? iv?.ToString() : ("ch-" + Guid.NewGuid().ToString("N").Substring(0, 6));
-                    string name = d != null && d.TryGetValue("name", out var nv) ? nv?.ToString()?.Trim() : "";
-                    string server = d != null && d.TryGetValue("server", out var sv) ? sv?.ToString()?.Trim() : "";
-                    if (game != null || launching) return new { ok = false, error = "请在游戏退出后添加渠道。" };
-                    if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name) ||
-                        string.Equals(id, "online", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(id, "offline", StringComparison.OrdinalIgnoreCase))
-                        return new { ok = false, error = "渠道名称或标识无效。" };
+                    string name = Field(d, "name"), server = Field(d, "server"), aimeDb = Field(d, "aimeDb"), key = Field(d, "keychip");
+                    if (name.Length == 0 || server.Length == 0) return new { ok = false, error = "渠道的名称和服务器都要填。" };
+                    if (key.Length != 0 && !LauncherSystemTools.IsValidKeychip(key)) return new { ok = false, error = BadKeychip };
                     Save(c =>
                     {
                         if (c.Network.Profiles == null) c.Network.Profiles = new List<AmeChannelProfile>();
-                        c.Network.Profiles.RemoveAll(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
+                        string id = "ch-" + Guid.NewGuid().ToString("N").Substring(0, 8);
                         c.Network.Profiles.Add(new AmeChannelProfile
                         {
-                            Id = id,
-                            Name = name,
-                            Mode = string.IsNullOrEmpty(server) ? "offline" : "online",
-                            Server = server ?? ""
+                            Id = id, Name = name, Mode = "online", Server = server,
+                            AimeDb = aimeDb.Length == 0 ? ChannelProfiles.CardServer(server) : aimeDb, Keychip = key.Length == 0 ? null : key
                         });
                         ChannelProfiles.Select(c.Network, id);
-                    }, push: false);
-                    PlayerCareer.Invalidate();
-                    PushState();
-                    _ = ProbeNetworkQuietAsync();
+                    });
+                    _ = ReachAsync();
+                    return new { ok = true };
+                }
+
+                case "profile-delete":
+                {
+                    if (game != null || launching) return new { ok = false, error = "先退出游戏，再删除渠道。" };
+                    string pid = ArgStr(0);
+                    if (ChannelProfiles.Find(cfg.Network, pid) == null) return new { ok = false, error = "这个渠道已经不在了。" };
+                    Save(c => ChannelProfiles.Remove(c.Network, pid));
+                    _ = ReachAsync();
                     return new { ok = true };
                 }
 
                 case "network-heal":
-                    await ProbeNetworkQuietAsync();
-                    return new { ok = netReachable };
+                    await ReachAsync();
+                    return NetworkChip();
 
                 case "kill-stale-game":
-                    int killed = LauncherSystemTools.KillStaleGames();
+                {
+                    if (game != null || launching) return new { killed = 0 };
+                    int killed = await Task.Run(() => LauncherSystemTools.KillStaleGames());
                     PushState();
-                    return new { ok = true, killed };
+                    return new { killed };
+                }
 
                 case "pick":
                 {
                     string pkind = ArgStr(0);
                     if (pkind == "dir")
                     {
-                        using (var dlg = new FolderBrowserDialog { Description = "选择包含 Package 或 Sinmai.exe 的 SDEZ 游戏目录", ShowNewFolderButton = false })
+                        using (var dlg = new FolderBrowserDialog { Description = "选择放着 Package 或 Sinmai.exe 的游戏文件夹", ShowNewFolderButton = false })
                         {
                             if (dlg.ShowDialog(this) != DialogResult.OK) return null;
                             await HandlePickedGameDir(dlg.SelectedPath);
@@ -663,78 +433,59 @@ namespace AmeLauncher
                     {
                         using (var dlg = new OpenFileDialog
                         {
-                            Title = "选择自制谱压缩包、谱面文件或 .amemod 插件",
-                            Filter = "支持的文件 (*.zip;*.amemod;Music.xml;maidata.txt)|*.zip;*.amemod;Music.xml;maidata.txt|所有文件 (*.*)|*.*",
+                            Title = "选择自制谱压缩包、谱面文件、成绩表或 .amemod 插件",
+                            Filter = "支持的文件 (*.zip;*.amemod;*.csv;Music.xml;maidata.txt)|*.zip;*.amemod;*.csv;Music.xml;maidata.txt|所有文件 (*.*)|*.*",
                             Multiselect = true
                         })
                         {
                             if (dlg.ShowDialog(this) == DialogResult.OK)
-                                await HandleIncomingPaths(dlg.FileNames, pkind);
+                                await HandleIncomingPaths(dlg.FileNames, "");
                         }
                     }
                     return null;
                 }
 
                 case "setup-cancel":
-                    pendingSetupSource = null;
-                    pendingSetupKind = null;
+                    // Back to the first page. The drive of the last folder may be there again.
+                    pending = null;
                     setupNeedAccount = false;
-                    PushState();
-                    return null;
-
-                case "setup-skip":
-                    pendingSetupSource = null;
-                    setupNeedAccount = false;
-                    setupDismissed = true;
+                    if (!cart.Valid && ReloadConfig() && cart.Valid) _ = ScanLibraryAsync();
                     PushState();
                     return null;
 
                 case "setup-run":
-                {
-                    var choice = ArgDict(0);
-                    string ctl = choice != null && choice.TryGetValue("controller", out var cv) ? cv?.ToString() : "auto";
-                    if (!string.IsNullOrEmpty(pendingSetupSource))
+                    if (pending == null) return null;
+                    pending = TopologyProbe.InspectCartridge(pending.PackagePath);
+                    if (!pending.Valid) PushJine("这个文件夹里已经找不到游戏了，请重新选。");
+                    else
                     {
-                        var inspected = TopologyProbe.InspectCartridge(pendingSetupSource);
-                        if (!inspected.Valid)
-                        {
-                            PushJine("该目录中未找到有效的 Sinmai.exe / AMDaemon.NET.dll，请重新选择。");
-                            return null;
-                        }
-                        cart = inspected;
-                        Save(c =>
-                        {
-                            c.CartridgePath = inspected.PackagePath;
-                            c.Pulse.ControllerKind = string.IsNullOrWhiteSpace(ctl) ? "auto" : ctl;
-                        }, push: false);
+                        string root = pending.PackagePath;
+                        Seat(pending);
+                        // Another folder for a launcher that is already set up asks for nothing more.
+                        setupNeedAccount = !LauncherSystemTools.IsValidKeychip(cfg.Network.Keychip) || PlayerCareer.ActiveCode(cfg).Length == 0;
+                        Save(c => c.CartridgePath = root, push: false);
+                        _ = ScanLibraryAsync();
                     }
-                    pendingSetupSource = null;
-                    setupNeedAccount = true;
+                    pending = null;
                     PushState();
-                    _ = ScanLibraryAsync();
                     return null;
-                }
 
                 case "setup-finish":
                 {
                     var d = ArgDict(0);
-                    bool skip = d != null && d.TryGetValue("skip", out var sk) && sk is bool sb && sb;
-                    if (!skip && d != null)
+                    if (d != null)
                     {
-                        string key = d.TryGetValue("keychip", out var kv) ? kv?.ToString()?.Trim() : "";
-                        string card = d.TryGetValue("card", out var cv) ? cv?.ToString()?.Trim() : "";
-                        if (!string.IsNullOrEmpty(key) && !LauncherSystemTools.IsValidKeychip(key))
-                            return new { ok = false, why = "keychip" };
-                        if (!string.IsNullOrEmpty(card) && !LauncherSystemTools.IsValidCard(card))
-                            return new { ok = false, why = "card" };
+                        string server = Field(d, "server"), aimeDb = Field(d, "aimeDb"), key = Field(d, "keychip"), card = CardWallet.Digits(Field(d, "card"));
+                        if (key.Length != 0 && !LauncherSystemTools.IsValidKeychip(key)) return new { ok = false, error = BadKeychip };
+                        if (Field(d, "card").Length != 0 && !LauncherSystemTools.IsValidCard(card)) return new { ok = false, error = BadCard };
                         Save(c =>
                         {
-                            if (!string.IsNullOrEmpty(key)) c.Network.Keychip = key;
-                            if (!string.IsNullOrEmpty(card)) UpsertCardInConfig(c, "Main", card, true);
+                            ChannelProfiles.UpdateAccount(c.Network, server, aimeDb, key);
+                            if (card.Length != 0) UseCard(c, "Main", card);
                         }, push: false);
+                        _ = ReachAsync();
                     }
                     setupNeedAccount = false;
-                    setupDismissed = true;
                     PushState();
                     return new { ok = true };
                 }
@@ -745,7 +496,7 @@ namespace AmeLauncher
                     var paths = (additionalObjects ?? Array.Empty<object>()).OfType<CoreWebView2File>().Select(f => f.Path).Where(p => !string.IsNullOrEmpty(p)).ToArray();
                     if (paths.Length == 0)
                     {
-                        PushJine("请直接从资源管理器拖入文件夹、ZIP 或 .amemod 插件。");
+                        PushJine("请直接从资源管理器里拖文件或文件夹进来。");
                         return null;
                     }
                     await HandleIncomingPaths(paths, hint);
@@ -753,15 +504,16 @@ namespace AmeLauncher
                 }
 
                 case "chart-add":
-                    using (var dlg = new FolderBrowserDialog { Description = "选择包含 maidata.txt 或 Music.xml 的谱面/曲包文件夹", ShowNewFolderButton = false })
+                    using (var dlg = new FolderBrowserDialog { Description = "选择放着 maidata.txt 或 Music.xml 的谱面文件夹", ShowNewFolderButton = false })
                     {
                         if (dlg.ShowDialog(this) == DialogResult.OK)
                             await ImportChartsAsync(new[] { dlg.SelectedPath });
                     }
-                    return true;
+                    return null;
 
                 case "chart-delete":
                 {
+                    if (importing || launching) { PushJine("等游戏退出或当前任务完成后再删。"); return null; }
                     int mid = args.Length > 0 && args[0] != null ? Convert.ToInt32(args[0]) : 0;
                     if (OnlineChartsService.DeleteOwnedSong(library, mid, out string msg))
                     {
@@ -774,24 +526,16 @@ namespace AmeLauncher
 
                 case "pack-toggle":
                 {
-                    string packName = ArgStr(0);
                     bool on = args.Length > 1 && args[1] is bool b && b;
-                    if (string.Equals(packName, "A950", StringComparison.OrdinalIgnoreCase))
-                    {
-                        Directory.CreateDirectory(MusicLibrary.Root);
-                        string flag = Path.Combine(MusicLibrary.Root, "disabled");
-                        if (on) { if (File.Exists(flag)) File.Delete(flag); }
-                        else File.WriteAllText(flag, "1");
-                        cachedPackDtos = OnlineChartsService.BuildPackSummaries(library, cart.PackagePath);
-                        PushState();
-                        PushJine(on ? "已启用私有谱库 A950（下次启动游戏生效）" : "已临时停用私有谱库挂载（谱面文件均保留）");
-                    }
+                    if (ArgStr(0) != MusicLibrary.OwnCode) throw new InvalidOperationException("只有我的谱库可以开关。");
+                    Directory.CreateDirectory(MusicLibrary.Root);
+                    string flag = Path.Combine(MusicLibrary.Root, "disabled");
+                    if (on) File.Delete(flag); else File.WriteAllText(flag, "1");
+                    cachedPackDtos = OnlineChartsService.BuildPackSummaries(library);
+                    PushLibrary();
+                    PushJine((on ? "我的谱库已启用" : "我的谱库已停用，谱面都还在") + "，下次启动游戏生效。");
                     return null;
                 }
-
-                case "pack-delete":
-                    PushJine("为保护曲库安全，请在谱库星图右侧按单曲删除，或点「目录」在资源管理器中整理。");
-                    return null;
 
                 case "chart-online-list":
                     return await OnlineChartsService.FetchListAsync(ArgDict(0));
@@ -801,7 +545,7 @@ namespace AmeLauncher
 
                 case "chart-online-import":
                 {
-                    if (importing || launching) return new { ok = false, error = "当前有导入或游戏正在进行" };
+                    if (importing || launching) return new { ok = false, error = "等游戏退出或当前任务完成后再导入。" };
                     importing = true;
                     try
                     {
@@ -825,60 +569,29 @@ namespace AmeLauncher
                     return null;
 
                 case "hid-stop":
-                case "touch-serial-start":
-                case "touch-serial-stop":
-                    if (ch == "hid-stop") pulseTimer.Stop();
+                    pulseTimer.Stop();
                     return null;
 
                 case "controller-get":
-                    ProbePad();
-                    return BuildControllerDto();
+                    return BuildController();
 
                 case "controller-set":
                 {
                     string key = ArgStr(0);
                     object val = args.Length > 1 ? args[1] : null;
+                    bool on = val is bool flag && flag;
                     Save(c =>
                     {
                         switch (key)
                         {
-                            case "kind":
-                                c.Pulse.ControllerKind = val?.ToString() ?? "auto";
-                                break;
-                            case "singlePlayer":
-                                c.Display.SinglePlayer = val is bool sp && sp;
-                                break;
-                            case "ledOn":
-                                c.Pulse.LedSync = val is bool lo && lo;
-                                break;
-                            case "judgeA":
-                                c.Timing.AdjustOffsetFrames = ClampFloat(val, -10f, 10f);
-                                break;
-                            case "judgeB":
-                                c.Timing.JudgeOffsetFrames = ClampFloat(val, -10f, 10f);
-                                break;
-                            case "sensitivity":
-                                c.Pulse.TouchSensitivity = val == null ? 0 : Convert.ToInt32(val);
-                                if (c.Pulse.ZoneSensitivity != null) c.Pulse.ZoneSensitivity.Clear();
-                                break;
-                            case "sensZone":
-                                if (val is IDictionary<string, object> zd && zd.TryGetValue("zone", out var zObj) && zObj != null)
-                                {
-                                    if (c.Pulse.ZoneSensitivity == null) c.Pulse.ZoneSensitivity = new Dictionary<string, int>();
-                                    int lvl = zd.TryGetValue("level", out var lv) && lv != null ? Convert.ToInt32(lv) : 0;
-                                    c.Pulse.ZoneSensitivity[zObj.ToString()] = lvl;
-                                }
-                                break;
-                            case "fnKey":
-                                if (val is IDictionary<string, object> fd)
-                                {
-                                    int slot = fd.TryGetValue("i", out var idxObj) && idxObj != null ? Convert.ToInt32(idxObj) : 0;
-                                    string act = fd.TryGetValue("v", out var actObj) && actObj != null ? actObj.ToString() : "none";
-                                    if (slot == 2) c.Pulse.Fn1Action = act;
-                                    else if (slot == 3) c.Pulse.Fn2Action = act;
-                                    else if (slot == 4) c.Pulse.Fn3Action = act;
-                                }
-                                break;
+                            case "singlePlayer": c.Display.SinglePlayer = on; break;
+                            case "ledOn": c.Pulse.LedSync = on; break;
+                            case "judgeA": c.Timing.AdjustOffsetFrames = ClampFloat(val, -10f, 10f); break;
+                            case "judgeB": c.Timing.JudgeOffsetFrames = ClampFloat(val, -10f, 10f); break;
+                            case "fn1": c.Pulse.Fn1Action = val?.ToString() ?? "none"; break;
+                            case "fn2": c.Pulse.Fn2Action = val?.ToString() ?? "none"; break;
+                            case "fn3": c.Pulse.Fn3Action = val?.ToString() ?? "none"; break;
+                            default: throw new InvalidOperationException("未知的设置：" + key);
                         }
                     });
                     return null;
@@ -899,53 +612,45 @@ namespace AmeLauncher
                     return null;
 
                 case "vendor-tool":
-                    return LauncherSystemTools.GetVendorToolStatus(cfg, ArgStr(0));
+                    return LauncherSystemTools.DriverTool(cfg);
 
                 case "vendor-tool-pick":
-                    using (var dlg = new OpenFileDialog { Title = "选择手台官方调参/驱动工具 (.exe)", Filter = "可执行程序 (*.exe)|*.exe" })
-                    {
-                        if (dlg.ShowDialog(this) == DialogResult.OK)
-                            Save(c => c.Pulse.DriverToolPath = dlg.FileName);
-                    }
-                    return LauncherSystemTools.GetVendorToolStatus(cfg, ArgStr(0));
+                    using (var dlg = new OpenFileDialog { Title = "选择手台厂商的调参或驱动程序 (.exe)", Filter = "程序 (*.exe)|*.exe" })
+                        if (dlg.ShowDialog(this) == DialogResult.OK) Save(c => c.Pulse.DriverToolPath = dlg.FileName);
+                    return LauncherSystemTools.DriverTool(cfg);
 
                 case "vendor-tool-open":
                 {
-                    var st = LauncherSystemTools.GetVendorToolStatus(cfg, ArgStr(0));
-                    string p = st?.path;
-                    if (!string.IsNullOrEmpty(p) && File.Exists(p))
-                        Process.Start(new ProcessStartInfo(p) { WorkingDirectory = Path.GetDirectoryName(p), UseShellExecute = true });
+                    string tool = LauncherSystemTools.DriverTool(cfg).path;
+                    if (tool != null) Process.Start(new ProcessStartInfo(tool) { WorkingDirectory = Path.GetDirectoryName(tool), UseShellExecute = true })?.Dispose();
                     return null;
                 }
 
                 case "vendor-tool-close":
                 {
-                    var st = LauncherSystemTools.GetVendorToolStatus(cfg, ArgStr(0));
-                    string p = st?.path;
-                    if (!string.IsNullOrEmpty(p))
-                    {
-                        foreach (var pr in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(p)))
-                            using (pr) { try { pr.CloseMainWindow(); if (!pr.WaitForExit(800)) pr.Kill(); } catch { } }
-                    }
-                    return null;
+                    string tool = LauncherSystemTools.DriverTool(cfg).path;
+                    if (tool != null)
+                        await Task.Run(() =>
+                        {
+                            foreach (var p in LauncherSystemTools.Processes(tool))
+                                using (p)
+                                    try { p.CloseMainWindow(); if (!p.WaitForExit(1500)) p.Kill(); }
+                                    catch (Exception ex) when (ex is InvalidOperationException || ex is System.ComponentModel.Win32Exception) { }
+                        });
+                    return LauncherSystemTools.DriverTool(cfg);
                 }
 
                 case "vendor-tool-folder":
                 {
-                    var st = LauncherSystemTools.GetVendorToolStatus(cfg, ArgStr(0));
-                    string p = st?.path;
-                    if (!string.IsNullOrEmpty(p) && File.Exists(p))
-                        Process.Start(new ProcessStartInfo("explorer.exe", "\"" + Path.GetDirectoryName(p) + "\"") { UseShellExecute = true });
+                    string tool = LauncherSystemTools.DriverTool(cfg).path;
+                    if (tool != null) OpenFolder(Path.GetDirectoryName(tool));
                     return null;
                 }
 
                 case "vendor-tool-update":
                     using (var dlg = new OpenFileDialog { Title = "选择手台驱动压缩包 (.zip)", Filter = "ZIP 压缩包 (*.zip)|*.zip" })
-                    {
-                        if (dlg.ShowDialog(this) == DialogResult.OK)
-                            await InstallVendorDriverZip(dlg.FileName, ArgStr(0));
-                    }
-                    return null;
+                        if (dlg.ShowDialog(this) == DialogResult.OK) await InstallDriverZipAsync(dlg.FileName);
+                    return LauncherSystemTools.DriverTool(cfg);
 
                 case "settings-set":
                 {
@@ -953,31 +658,26 @@ namespace AmeLauncher
                     if (d == null) return null;
                     Save(c =>
                     {
-                        if (d.TryGetValue("boost", out var bv) && bv is bool b) c.Display.RtBoost = b;
-                        if (d.TryGetValue("exoskeleton", out var ev) && ev is bool exo) c.Display.ExoskeletonV6 = exo;
-                        if (d.TryGetValue("window", out var wv) && wv != null)
+                        if (d.TryGetValue("boost", out var bv) && bv is bool boost) c.Display.RtBoost = boost;
+                        if (d.TryGetValue("exclusive", out var av) && av is bool alone)
                         {
-                            string wm = wv.ToString();
-                            if (wm == "fill") { c.Display.Singularity = true; c.Display.Pacer = null; }
-                            else if (wm == "window") { c.Display.Singularity = false; c.Display.Pacer = "waitable"; }
-                            else if (wm == "keep") { c.Display.Singularity = false; c.Display.Pacer = "native"; }
+                            c.Audio.Mode = null;
+                            c.Audio.ExclusiveWasapi = alone;
                         }
-                        if (d.TryGetValue("monitor", out var mv) && mv != null)
+                        if (d.TryGetValue("window", out var wv))
                         {
-                            string ms = mv.ToString();
-                            if (ms == "auto")
-                            {
-                                var portrait = topology?.Monitors?.FirstOrDefault(m => m.IsPortrait);
-                                if (portrait != null) { c.Display.MonitorIndex = portrait.Index; c.Display.TargetDisplay = portrait.DeviceName; }
-                                else { c.Display.TargetDisplay = ""; }
-                            }
-                            else if (int.TryParse(ms, out int idx))
-                            {
-                                var mon = topology?.Monitors?.FirstOrDefault(m => m.Index == idx);
-                                c.Display.MonitorIndex = idx;
-                                c.Display.TargetDisplay = mon?.DeviceName ?? "";
-                                if (mon != null) { c.Display.Width = mon.Width; c.Display.Height = mon.Height; }
-                            }
+                            string way = wv?.ToString();
+                            if (way != "fill" && way != "window" && way != "keep") throw new InvalidOperationException("未知的呈现模式。");
+                            c.Display.ExoskeletonV6 = true;
+                            c.Display.Singularity = way == "fill";
+                            c.Display.Pacer = way == "fill" ? null : way == "keep" ? "native" : "waitable";
+                        }
+                        if (d.TryGetValue("monitor", out var mv))
+                        {
+                            bool auto = mv?.ToString() == "auto";
+                            var screen = auto ? TopologyProbe.Best(topology) : topology?.Monitors.FirstOrDefault(m => m.Index.ToString() == mv?.ToString());
+                            if (screen == null) throw new InvalidOperationException("这块屏幕没有接上。");
+                            UseScreen(c.Display, screen, auto);
                         }
                     });
                     return null;
@@ -985,102 +685,109 @@ namespace AmeLauncher
 
                 case "flash-display":
                 {
-                    string monVal = ArgStr(0);
-                    if (topology == null) topology = TopologyProbe.Probe();
-                    MonitorInfoDto target = null;
-                    if (int.TryParse(monVal, out int idx))
-                        target = topology.Monitors.FirstOrDefault(m => m.Index == idx);
-                    target = target ?? TopologyProbe.Pick(cfg.Display, topology) ?? topology.Monitors.FirstOrDefault();
-                    MonitorFlash.ShowOn(target);
+                    if (topology == null) TakeMachine(TopologyProbe.Probe());
+                    var used = TopologyProbe.Pick(cfg.Display, topology);
+                    var target = topology.Monitors.FirstOrDefault(m => m.Index.ToString() == ArgStr(0)) ?? used;
+                    MonitorFlash.ShowOn(target, target == used ? "舞萌会显示在这块屏幕上" : "没有选这块屏幕");
                     return null;
                 }
 
                 case "reset-display":
-                    topology = TopologyProbe.Probe();
+                    await RefreshMachineAsync();
+                    if (TopologyProbe.Best(topology) == null) { PushJine("没有找到屏幕。"); return null; }
                     Save(c =>
                     {
-                        var best = topology.Monitors.FirstOrDefault(m => m.IsPortrait)
-                            ?? topology.Monitors.FirstOrDefault(m => !m.Primary)
-                            ?? topology.Monitors.FirstOrDefault();
-                        if (best != null)
-                        {
-                            c.Display.MonitorIndex = best.Index;
-                            c.Display.TargetDisplay = best.DeviceName;
-                            c.Display.Width = best.Width;
-                            c.Display.Height = best.Height;
-                        }
-                        c.Display.ExoskeletonV6 = true;
-                        c.Display.Singularity = best?.IsPortrait == true;
+                        UseScreen(c.Display, TopologyProbe.Best(topology), true);
+                        c.Display.ExoskeletonV6 = c.Display.Singularity = true;
                         c.Display.Pacer = null;
                     });
-                    PushJine("显示拓扑已重置为最佳推荐配置。");
+                    PushJine("已改回自动。" + ScreenNote());
                     return null;
 
                 case "sinmod-config-get":
-                    return BuildPureSettingsDto();
+                    return BuildPlaySettings();
 
                 case "sinmod-config-set":
                 {
                     var patch = ArgDict(0);
-                    if (patch != null)
+                    if (patch == null) return null;
+                    foreach (string name in patch.Keys)
+                        if (Array.IndexOf(PlayKeys, name) < 0) throw new InvalidOperationException("未知的设置：" + name);
+                    Save(c =>
                     {
-                        Save(c =>
+                        void Take(string name, Action<bool> set) { if (patch.TryGetValue(name, out var v) && v is bool on) set(on); }
+                        // ame-hud keeps a value of its own that would win over the one set here.
+                        void Hud(string option) { if (c.Mods.TryGetValue("ame-hud", out var own)) own?.Remove(option); }
+                        Take("unlockAll", on => c.Gameplay.UnlockAll = c.Gameplay.UtageRatingUnlock = on);
+                        Take("inifTicket", on => c.Gameplay.InifTicket = on);
+                        Take("infiniteFreedom", on => c.Gameplay.InfiniteFreedomTime = on);
+                        Take("scoreAutoSave", on => c.Gameplay.ScoreAutoSave = on);
+                        Take("scoreCarryOver", on => c.Gameplay.ScoreCarryOver = on);
+                        Take("offlineScores", on => c.Gameplay.OfflineScores = on);
+                        Take("syncPortal", on =>
                         {
-                            if (patch.TryGetValue("unlockAll", out var v1) && v1 is bool b1) { c.Gameplay.UnlockAll = b1; c.Gameplay.UtageRatingUnlock = b1; }
-                            if (patch.TryGetValue("inifTicket", out var v2) && v2 is bool b2) c.Gameplay.InifTicket = b2;
-                            if (patch.TryGetValue("infiniteFreedom", out var v3) && v3 is bool b3) c.Gameplay.InfiniteFreedomTime = b3;
-                            if (patch.TryGetValue("scoreAutoSave", out var save) && save is bool early) c.Gameplay.ScoreAutoSave = early;
-                            if (patch.TryGetValue("syncPortal", out var sync) && sync is bool vsync) {
-                                c.Display.SingularityQueueAhead = vsync;
-                                if (vsync) c.Display.SingularityTearing = null;
-                            }
-                            if (patch.TryGetValue("showDecimal", out var v5) && v5 is bool b5) c.Gameplay.LevelDecimal = b5;
-                            if (patch.TryGetValue("timingDisplay", out var v6) && v6 is bool b6) c.Visuals.TimingBar = b6;
-                            if (patch.TryGetValue("centerReticle", out var v7) && v7 is bool b7) c.Visuals.CenterReticle = b7;
-                            if (patch.TryGetValue("statusHudStart", out var v8) && v8 is bool b8) c.Visuals.StatusStrip = b8;
-                            if (patch.TryGetValue("disableMask", out var v9) && v9 is bool b9) c.Visuals.DisableMask = b9;
-                            if (patch.TryGetValue("touchOffsetMs", out var v10) && v10 != null) c.Timing.TouchOffsetMs = ClampFloat(v10, -200f, 200f);
+                            c.Display.SingularityQueueAhead = on;
+                            if (on) c.Display.SingularityTearing = null;
+                        });
+                        Take("showDecimal", on => c.Gameplay.LevelDecimal = on);
+                        Take("timingDisplay", on => { c.Visuals.TimingBar = on; Hud("timingBar"); });
+                        Take("centerReticle", on => { c.Visuals.CenterReticle = on; Hud("centerReticle"); });
+                        Take("disableMask", on => { c.Visuals.DisableMask = on; Hud("disableMask"); });
+                        Take("statusHudStart", on => c.Visuals.StatusStrip = on);
+                        if (patch.TryGetValue("touchOffsetMs", out var offset) && offset != null) c.Timing.TouchOffsetMs = ClampFloat(offset, -200f, 200f);
+                    });
+                    return BuildPlaySettings();
+                }
 
-                            if (patch.TryGetValue("aimeCards", out var cardsObj) && cardsObj is IEnumerable rawCards)
-                            {
-                                var nextCards = new List<AmeCard>();
-                                foreach (var item in rawCards)
-                                {
-                                    if (!(item is IDictionary<string, object> cd)) continue;
-                                    string nm = cd.TryGetValue("name", out var nObj) ? nObj?.ToString()?.Trim() : "";
-                                    string cdStr = cd.TryGetValue("code", out var cObj) ? cObj?.ToString()?.Trim() : "";
-                                    if (LauncherSystemTools.IsValidCard(cdStr))
-                                        nextCards.Add(new AmeCard { Name = string.IsNullOrEmpty(nm) ? "Card" : nm, AccessCode = cdStr });
-                                }
-                                c.Aime.Cards = nextCards;
-                            }
-                            if (patch.TryGetValue("currentCard", out var curObj) && curObj != null)
-                            {
-                                string curStr = curObj.ToString().Trim();
-                                var match = c.Aime.Cards?.FirstOrDefault(x => string.Equals(x.AccessCode, curStr, StringComparison.OrdinalIgnoreCase)
-                                    || string.Equals(x.Name, curStr, StringComparison.OrdinalIgnoreCase));
-                                c.Aime.ActiveCard = match != null ? match.Name : curStr;
-                            }
-                        }, push: false);
-                        PlayerCareer.Invalidate();
-                        PushState();
-                    }
-                    return new { ok = true, config = BuildPureSettingsDto() };
+                case "card-add":
+                {
+                    var d = ArgDict(0);
+                    string code = CardWallet.Digits(Field(d, "code")), name = Field(d, "name"), shown = "";
+                    if (!LauncherSystemTools.IsValidCard(code)) return new { ok = false, error = BadCard };
+                    bool known = cfg.Aime.Cards.Any(c => c != null && CardWallet.Digits(c.AccessCode) == code);
+                    Save(c => shown = UseCard(c, name, code));
+                    return new { ok = true, name = shown, known };
+                }
+
+                case "card-use":
+                {
+                    string code = ArgStr(0);
+                    Save(c =>
+                    {
+                        if (c.Aime.Cards.Any(x => x != null && CardWallet.Digits(x.AccessCode) == code)) UseCard(c, "", code);
+                    });
+                    return null;
+                }
+
+                case "card-delete":
+                {
+                    string code = ArgStr(0);
+                    Save(c =>
+                    {
+                        string active = PlayerCareer.ActiveCode(c);
+                        c.Aime.Cards.RemoveAll(x => x == null || CardWallet.Digits(x.AccessCode) == code);
+                        if (active != code) return;
+                        // The kernel swipes the first card when the named one is gone. Say so in the file as well.
+                        c.Aime.ActiveCard = c.Aime.Cards.FirstOrDefault(x => CardWallet.IsCode(x.AccessCode))?.Name ?? "";
+                    });
+                    return null;
                 }
 
                 case "plugin-toggle":
                 {
                     if (args.Length < 2 || !(args[1] is bool enabled))
                         return new { ok = false, message = "缺少启停状态。" };
-                    if (importing || launching || !ReloadConfig())
-                        return new { ok = false, message = "正在启动、导入或读取配置，请稍后重试。" };
+                    // A game that runs takes the change by itself; only while it is being started the answer would be a guess.
+                    if (importing || launching && game == null || !ReloadConfig())
+                        return new { ok = false, message = "正在启动或安装，等一下再改。" };
                     bool applied = ModVault.SetEnabled(cfg, ArgStr(0), enabled, game != null, out string message);
+                    configStamp = ConfigStamp();
                     PushState();
                     return new { ok = applied, message };
                 }
 
                 case "mod-add":
-                    using (var dlg = new OpenFileDialog { Title = "安装原生 Ame.Api / 兼容插件 (.amemod)", Filter = "AME 插件包 (*.amemod)|*.amemod" })
+                    using (var dlg = new OpenFileDialog { Title = "选择插件包 (.amemod)", Filter = "AME 插件包 (*.amemod)|*.amemod" })
                     {
                         if (dlg.ShowDialog(this) == DialogResult.OK)
                             await InstallModPackageAsync(dlg.FileName);
@@ -1097,29 +804,15 @@ namespace AmeLauncher
                     return LauncherSystemTools.RegisterMcpAgent(ArgStr(0));
 
                 case "report":
-                    playback = PlaybackReport.Load();
-                    if (playback != null && playback.Length > 0)
-                        PushJine(string.Join(" · ", playback));
-                    else
-                        PushJine("暂无上次游玩记录，打完一局退出后会自动生成诊断摘要。");
-                    return null;
-
-                case "expert-diagnose":
                 {
-                    topology = TopologyProbe.Probe();
-                    ProbePad();
-                    await ProbeNetworkQuietAsync();
-                    var pre = await ConciergeService.RunPreflightAsync(cfg, topology);
-                    var issues = ModVault.Catalog(cfg).Errors;
-                    string msg = $"P8 预检 {(topology.KernelReady && cart.Valid ? "✓ 就绪" : "⚠ 待处理")} · " +
-                        $"手台：{(string.IsNullOrEmpty(controller) ? "键盘模式" : controller)} · " +
-                        $"网络：{(string.Equals(cfg.Network.Mode, "offline", StringComparison.OrdinalIgnoreCase) ? "离线游客" : (pre.ServerRttMs >= 0 ? "连通 (" + pre.ServerRttMs + "ms)" : "不可达"))} · " +
-                        $"曲库：{cachedChartDtos.Length} 首" +
-                        (issues.Count > 0 ? $" · 插件提示 {issues.Count} 项" : "");
-                    PushState();
-                    PushJine(msg);
+                    var lines = PlaybackReport.Load();
+                    PushJine(lines.Length == 0 ? "还没有游玩记录。打完一局退出后就有了。" : string.Join("\n", lines));
                     return null;
                 }
+
+                case "expert-diagnose":
+                    PushJine(await CheckUpAsync());
+                    return null;
 
                 case "start":
                     if (!launching && game == null) _ = LaunchGameAsync();
@@ -1131,47 +824,65 @@ namespace AmeLauncher
 
                 case "card-swipe":
                 {
-                    string code = PlayerCareer.ResolveActiveAccessCode(cart.PackagePath, cfg);
-                    if (string.IsNullOrEmpty(code))
-                    {
-                        PushJine("尚未配置 20 位 Aime 卡号，请先去设置页添加。",
-                            ("去设置配卡", "open-settings", null, null));
-                        return null;
-                    }
-                    bool tapped = PulseHost.InjectAimeCardTap(code);
-                    PushJine(tapped ? $"已向游戏读卡器刷入卡片：{cfg.Aime?.ActiveCard ?? "Main"}" : "刷卡信号发送失败，请确认游戏已进入刷卡界面。");
+                    if (!ReloadConfig()) return null;
+                    string code = PlayerCareer.ActiveCode(cfg);
+                    if (code.Length == 0) PushJine("卡包里还没有卡。", ("去加一张", () => Push("open", "settings")));
+                    else PushJine(PulseHost.InjectAimeCardTap(code) ? $"已发送刷卡：{ScoreDesk.CardName(cfg)}。游戏停在登录界面时会认这张卡。" : "没能发出刷卡，读卡通道没有打开。");
                     return null;
                 }
 
                 case "stop":
-                    if (game != null && !game.HasExited)
-                    {
-                        try
-                        {
-                            if (!game.CloseMainWindow()) game.Kill();
-                            else
-                            {
-                                await Task.Delay(1500);
-                                if (game != null && !game.HasExited) game.Kill();
-                            }
-                        }
-                        catch { }
-                    }
+                    await StopGameAsync();
                     return null;
+
+                case "scores":
+                case "scores-folder":
+                case "scores-export":
+                case "scores-import":
+                case "scores-claim":
+                case "scores-undo":
+                case "scores-not-mine":
+                    return await ScoreRpc(ch, args);
             }
-            return null;
+            throw new InvalidOperationException("未知的操作：" + ch);
         }
 
-        private static void UpsertCardInConfig(AmeConfig c, string name, string code, bool makeActive)
+        private const string BadKeychip = "Keychip 是 8 到 31 位的字母、数字和横线。";
+        private const string BadCard = "卡号是 20 位数字。";
+
+        private static readonly string[] PlayKeys =
         {
-            if (c.Aime == null) c.Aime = new AmeAime();
-            if (c.Aime.Cards == null) c.Aime.Cards = new List<AmeCard>();
-            var hit = c.Aime.Cards.FirstOrDefault(x => x != null &&
-                (string.Equals(x.AccessCode, code, StringComparison.OrdinalIgnoreCase) ||
-                 string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)));
-            if (hit != null) { hit.AccessCode = code; if (!string.IsNullOrWhiteSpace(name)) hit.Name = name; }
-            else c.Aime.Cards.Add(new AmeCard { Name = string.IsNullOrWhiteSpace(name) ? "Main" : name, AccessCode = code });
-            if (makeActive) c.Aime.ActiveCard = hit != null ? hit.Name : (string.IsNullOrWhiteSpace(name) ? "Main" : name);
+            "unlockAll", "inifTicket", "infiniteFreedom", "scoreAutoSave", "scoreCarryOver", "offlineScores", "syncPortal", "showDecimal",
+            "timingDisplay", "centerReticle", "disableMask", "statusHudStart", "touchOffsetMs"
+        };
+
+        private static string Field(IDictionary<string, object> d, string name) =>
+            d != null && d.TryGetValue(name, out var value) ? value?.ToString().Trim() ?? "" : "";
+
+        /// <summary>
+        /// Makes a card the active one, adding it first when the wallet does not have this number. The number is the
+        /// card: a name that is taken gets a new card beside the old one, never a new number for it.
+        /// </summary>
+        /// <returns>The name the card goes by.</returns>
+        private static string UseCard(AmeConfig c, string name, string code)
+        {
+            var card = c.Aime.Cards.FirstOrDefault(x => x != null && CardWallet.Digits(x.AccessCode) == code);
+            if (card == null)
+            {
+                card = new AmeCard { Name = name, AccessCode = code };
+                c.Aime.Cards.Add(card);
+            }
+            // The active card is remembered by name, so it needs one no other card has.
+            card.Name = CardWallet.FreeName(card.Name, code, PlayerCareer.Wallet(c));
+            return c.Aime.ActiveCard = card.Name;
+        }
+
+        private static void UseScreen(AmeDisplay d, MonitorInfoDto screen, bool automatic)
+        {
+            d.TargetDisplay = automatic ? "" : screen.DeviceName;
+            d.MonitorIndex = screen.Index;
+            d.Width = screen.Width;
+            d.Height = screen.Height;
         }
 
         private static float ClampFloat(object raw, float min, float max)
@@ -1181,126 +892,124 @@ namespace AmeLauncher
             return Math.Max(min, Math.Min(max, v));
         }
 
-        private void ProbePad()
+        /// <summary>Asks both servers. A quiet check keeps showing the last answer until there is a new one.</summary>
+        private async Task ReachAsync(bool quiet = false)
         {
-            if (launching && game == null) return;
-            string name = PulseHost.SummarizeConnectedBuses(out int count);
-            controller = count == 0 ? "" : name;
-        }
-
-        private async Task ProbeNetworkQuietAsync()
-        {
-            try
+            int revision = ++reachRevision;
+            var network = cfg.Network;
+            reachAt = DateTime.UtcNow;
+            if (!quiet)
             {
-                if (string.Equals(cfg.Network.Mode, "offline", StringComparison.OrdinalIgnoreCase))
-                {
-                    netReachable = true;
-                }
-                else
-                {
-                    var pre = await ConciergeService.RunPreflightAsync(cfg, topology ?? TopologyProbe.Probe());
-                    netReachable = pre.ServerRttMs >= 0;
-                }
+                reach = null;
                 Push("checks", BuildChecks());
             }
-            catch { }
+            var times = await ConciergeService.ReachAsync(network);
+            if (revision != reachRevision) return;
+            reach = times;
+            Push("checks", BuildChecks());
+        }
+
+        /// <summary>The first start with the score book: earlier saves are taken in once.</summary>
+        private async Task StartBookAsync()
+        {
+            var settings = cfg;
+            string package = cart.PackagePath;
+            try
+            {
+                string taken = await Task.Run(() => PlayerCareer.Start(package, settings));
+                if (taken == null) return;
+                LauncherLog.Write("[scores] " + taken);
+                await PushScoresAsync();
+            }
+            catch (Exception ex) { LauncherLog.Write("[scores] " + ex); }
         }
 
         private async Task HandlePickedGameDir(string folder)
         {
+            if (importing || launching) { PushJine("等游戏退出或当前任务完成后再换游戏文件夹。"); return; }
             var inspected = TopologyProbe.InspectCartridge(folder);
             if (!inspected.Valid)
             {
-                PushJine("没找到 Sinmai.exe，请选择包含 Package 的游戏目录或直接选择 Package。");
+                PushJine("这里没有找到 Sinmai.exe。请选放着 Package 的游戏文件夹，或者直接选 Package。");
                 return;
             }
-            if (!cart.Valid && !setupDismissed)
+            if (!cart.Valid)
             {
-                pendingSetupSource = inspected.PackagePath;
-                pendingSetupKind = "dir";
+                pending = inspected;
                 PushState();
                 return;
             }
-            cart = inspected;
-            library = null;
-            PlayerCareer.Invalidate();
+            Seat(inspected);
             Save(c => c.CartridgePath = inspected.PackagePath);
-            PushJine("已切换游戏卡带目录：" + inspected.PackagePath);
+            PushJine("游戏文件夹换成了 " + inspected.PackagePath);
             await ScanLibraryAsync();
         }
 
         private async Task HandleIncomingPaths(string[] paths, string hint)
         {
             if (paths == null || paths.Length == 0) return;
-            if (!string.IsNullOrEmpty(hint) && hint.StartsWith("vendor-tool:", StringComparison.OrdinalIgnoreCase))
-            {
-                string kind = hint.Substring("vendor-tool:".Length);
-                await InstallVendorDriverZip(paths[0], kind);
-                return;
-            }
-            if (paths.Length == 1 && (string.Equals(Path.GetExtension(paths[0]), ".amemod", StringComparison.OrdinalIgnoreCase) ||
-                (Directory.Exists(paths[0]) && File.Exists(Path.Combine(paths[0], "plugin.json")))))
-            {
-                await InstallModPackageAsync(paths[0]);
-                return;
-            }
-            if (paths.Length == 1 && Directory.Exists(paths[0]) && TopologyProbe.ResolvePackageDir(paths[0]) != null)
-            {
-                await HandlePickedGameDir(paths[0]);
-                return;
-            }
-            await ImportChartsAsync(paths);
+            if (hint == "vendor-tool") { await InstallDriverZipAsync(paths[0]); return; }
+            string kind = paths.Length == 1 ? Path.GetExtension(paths[0]).ToLowerInvariant() : "";
+            bool folder = paths.Length == 1 && Directory.Exists(paths[0]);
+            if (kind == ".amemod" || folder && File.Exists(Path.Combine(paths[0], "plugin.json"))) await InstallModPackageAsync(paths[0]);
+            else if (kind == ".csv") await ImportScoresAsync(paths[0]);
+            else if (folder && TopologyProbe.ResolvePackageDir(paths[0]) != null) await HandlePickedGameDir(paths[0]);
+            else await ImportChartsAsync(paths);
         }
 
-        private async Task InstallVendorDriverZip(string zipPath, string kind)
+        private async Task InstallDriverZipAsync(string zip)
         {
-            if (!File.Exists(zipPath) || !zipPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            if (!File.Exists(zip) || !zip.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
             {
-                PushJine("目前支持直接解压 .zip 驱动压缩包，或点「选 .exe」直接关联已解压的驱动工具。");
+                PushJine("只能解压 .zip。别的格式先自己解开，再点「选 .exe」。");
                 return;
             }
+            string folder = LauncherSystemTools.DriverFolder, temp = folder + ".new-" + Guid.NewGuid().ToString("N");
+            SetBusy("正在解压驱动工具…");
             try
             {
-                SetBusy("正在解压手台驱动工具…", 40);
-                string dst = Path.Combine(LauncherPaths.DistRoot, "tools", "drivers", string.IsNullOrWhiteSpace(kind) ? "controller" : kind);
-                await Task.Run(() =>
+                string tool = await Task.Run(() =>
                 {
-                    if (Directory.Exists(dst)) Directory.Delete(dst, true);
-                    Directory.CreateDirectory(dst);
-                    ZipFile.ExtractToDirectory(zipPath, dst);
+                    Directory.CreateDirectory(temp);
+                    ZipFile.ExtractToDirectory(zip, temp);
+                    string found = LauncherSystemTools.MainProgram(temp);
+                    if (found == null) return null;
+                    if (Directory.Exists(folder)) Directory.Delete(folder, true);
+                    Directory.Move(temp, folder);
+                    return folder + found.Substring(temp.Length);
                 });
-                string exe = Directory.EnumerateFiles(dst, "*.exe", SearchOption.AllDirectories).FirstOrDefault();
-                if (!string.IsNullOrEmpty(exe))
-                {
-                    Save(c => c.Pulse.DriverToolPath = exe);
-                    PushJine("驱动工具已更新：" + Path.GetFileName(exe));
-                }
-                else PushJine("已解压驱动包，但未在其中发现 .exe 可执行文件。");
+                if (tool == null) { PushJine("这个压缩包里没有 .exe，原来的工具没有动。"); return; }
+                Save(c => c.Pulse.DriverToolPath = tool);
+                PushJine("驱动工具换成了 " + Path.GetFileName(tool) + "。");
             }
-            catch (Exception ex) { PushJine("驱动包解压失败：" + ex.Message); }
-            finally { SetBusy(null); }
+            catch (Exception ex) { PushJine("没有解压成功：" + ex.Message); }
+            finally
+            {
+                SetBusy(null);
+                try { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+                catch (Exception ex) when (LocalStore.Recoverable(ex)) { }
+            }
         }
 
         private async Task InstallModPackageAsync(string pkgPath)
         {
-            if (importing || launching) { PushJine("请等游戏结束或当前任务完成后再安装插件。"); return; }
-            if (MessageBox.Show(this, "插件会在游戏进程内运行本地代码，请仅安装信任的插件包：\n\n" + pkgPath + "\n\n确认安装？",
+            if (importing || launching) { PushJine("等游戏退出或当前任务完成后再装插件。"); return; }
+            if (MessageBox.Show(this, "插件会在游戏里运行它自己的代码，只装信得过的：\n\n" + pkgPath + "\n\n安装吗？",
                 "安装插件", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
 
             importing = true;
-            SetBusy("正在校验并安装插件…", 50);
+            SetBusy("正在检查并安装插件…");
             try
             {
                 var next = ConfigStore.FromJson(ConfigStore.ToJson(cfg));
-                string result = await Task.Run(() => ModVault.Install(pkgPath, next));
-                cfg = next;
-                PushJine(result);
+                PushJine(await Task.Run(() => ModVault.Install(pkgPath, next)));
             }
             finally
             {
                 importing = false;
                 SetBusy(null);
+                ReloadConfig();
                 PushState();
             }
         }
@@ -1317,19 +1026,20 @@ namespace AmeLauncher
                 {
                     var lib = MusicLibrary.Scan(pkg);
                     var charts = OnlineChartsService.ProjectConstellationSongs(lib);
-                    var packs = OnlineChartsService.BuildPackSummaries(lib, pkg);
+                    var packs = OnlineChartsService.BuildPackSummaries(lib);
                     return (lib, charts, packs);
                 });
                 if (token != generation) return;
                 library = result.lib;
+                songs = library.Songs.GroupBy(s => s.id).ToDictionary(g => g.Key, g => g.First());
                 cachedChartDtos = result.charts;
                 cachedPackDtos = result.packs;
-                PushState();
+                PushLibrary();
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
                 if (token != generation) return;
-                PushJine("部分曲包无法读取，请检查磁盘连接或目录权限。");
+                PushJine("有曲包读不出来，请检查磁盘有没有接好。");
             }
             finally
             {
@@ -1337,17 +1047,20 @@ namespace AmeLauncher
             }
         }
 
+        /// <summary>The songs change only with a scan, so they do not travel with every state.</summary>
+        private void PushLibrary() => Push("library", new { ready = library != null, charts = cachedChartDtos, packs = cachedPackDtos, issues = library?.Issues.ToArray() ?? Array.Empty<string>() });
+
         private async Task ImportChartsAsync(string[] paths)
         {
-            if (!cart.Valid) { PushJine("请先选择或拖入 SDEZ 游戏文件夹。"); return; }
-            if (importing || launching) { PushJine("请等当前操作或游戏结束后再导入。"); return; }
+            if (!cart.Valid) { PushJine("先选好游戏文件夹，再导入谱面。"); return; }
+            if (importing || launching) { PushJine("等游戏退出或当前任务完成后再导入。"); return; }
             importing = true;
             generation++;
-            SetBusy("正在导入曲谱与音频…", 20);
+            SetBusy("正在导入谱面…");
             try
             {
                 string pkg = cart.PackagePath;
-                var report = new Progress<string>(s => SetBusy(s, 65));
+                var report = new Progress<string>(s => { if (importing) SetBusy(s); });
                 string result = await Task.Run(() =>
                     new ChartImport(pkg, MusicLibrary.Scan(pkg), ((IProgress<string>)report).Report).Run(paths));
                 SetBusy(null);
@@ -1356,7 +1069,7 @@ namespace AmeLauncher
             catch (Exception ex)
             {
                 SetBusy(null);
-                PushJine("导入未完成：" + ex.Message);
+                PushJine("没有导入成功：" + ex.Message);
             }
             finally
             {
@@ -1371,26 +1084,37 @@ namespace AmeLauncher
             if (game == null || game.HasExited) return;
             int pid = game.Id;
             var hwnd = PlayWindow(pid);
-            if (hwnd == IntPtr.Zero) { PushJine("游戏窗口还在初始化中，请稍候。"); return; }
+            if (hwnd == IntPtr.Zero) { PushJine("游戏窗口还没出来，等一下。"); return; }
             ActivateWindow(hwnd);
             await Task.Delay(120);
             if (game == null || game.Id != pid || game.HasExited) return;
             if (IsGameForeground(pid)) WindowState = FormWindowState.Minimized;
-            else PushJine("未能自动切到前台，请按 Alt + Tab 切换到游戏窗口。");
+            else PushJine("没能切到游戏，请按 Alt + Tab 换过去。");
+        }
+
+        private async Task StopGameAsync()
+        {
+            var ending = game;
+            if (ending == null || stopping) return;
+            stopping = true;
+            try
+            {
+                if (ending.CloseMainWindow()) await Task.Run(() => ending.WaitForExit(6000));
+                if (!ending.HasExited) ending.Kill();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException || ex is System.ComponentModel.Win32Exception) { }
         }
 
         private async Task LaunchGameAsync()
         {
             if (!cart.Valid || topology?.KernelReady != true)
             {
-                PushJine("请先检查游戏卡带路径与 runtime 核心组件。");
+                PushJine(!cart.Valid ? "还没有选好游戏文件夹。" : "缺少游戏运行组件，请重新安装启动器。");
                 return;
             }
-            var existing = Process.GetProcessesByName("Sinmai");
-            foreach (var p in existing) p.Dispose();
-            if (existing.Length > 0)
+            if (ConciergeService.CountProcesses("Sinmai") > 0)
             {
-                PushJine("检测到已有 Sinmai.exe 正在运行，请先结束上一局或点击「清理残留进程」。");
+                PushJine("已经有一个 Sinmai 在运行。先退出它，或者点「结束残留进程」。");
                 PushState();
                 return;
             }
@@ -1398,18 +1122,18 @@ namespace AmeLauncher
             pulseTimer.Stop();
             var originalState = WindowState;
             launching = true;
-            stageText = "准备卡带槽…";
-            ++displayRevision;
+            stopping = false;
+            stageText = "正在准备…";
+            ++machineRevision;
             PushState();
-            Push("stage", stageText);
 
             try
             {
-                topology = TopologyProbe.Probe();
+                TakeMachine(TopologyProbe.Probe());
                 var selected = TopologyProbe.Pick(cfg.Display, topology);
                 if (selected != null && !string.IsNullOrEmpty(cfg.Display.TargetDisplay) &&
                     !string.Equals(selected.DeviceName, cfg.Display.TargetDisplay, StringComparison.OrdinalIgnoreCase))
-                    PushJine($"原目标屏幕未连接，本次自动切换到屏幕 {selected.Index}。");
+                    PushJine($"选的屏幕没接上，这次用屏幕 {selected.Index}。");
 
                 PulseHost.ReleaseHardwareForGame();
                 var session = ConfigStore.FromJson(ConfigStore.ToJson(cfg));
@@ -1418,15 +1142,16 @@ namespace AmeLauncher
                 var start = await Task.Run(() => AmeInjector.LaunchCartridge(session, topology));
                 if (start.CanSkipCharts)
                 {
-                    if (!DirectPlay.AskSkip(this, start)) { PushJine("已取消启动，私有谱库保持原样。"); return; }
+                    if (!DirectPlay.AskSkip(this, start)) { PushJine("没有启动，谱库没有动。"); return; }
                     start = await Task.Run(() => AmeInjector.LaunchSession(session, topology, false));
                 }
-                if (!start.Ok) { PushJine("游戏未能启动：" + start.Message); return; }
+                if (!start.Ok) { PushJine("没有启动成功：" + start.Message); return; }
 
                 try { game = Process.GetProcessById(start.Pid); } catch (ArgumentException) { }
-                stageText = "AME-ZERO 运行中";
+                stageText = "运行中";
+                live = new RunningMods(Path.Combine(LauncherPaths.LogsDir, "ame_runtime.log"));
+                gameTimer.Start();
                 PushState();
-                Push("stage", stageText);
 
                 uint code = 0;
                 bool exited;
@@ -1453,7 +1178,7 @@ namespace AmeLauncher
                             }
                             await Task.WhenAny(wait, Task.Delay(200));
                         }
-                        if (!handedOff && !wait.IsCompleted) Push("stage", "后台运行中");
+                        if (!handedOff && !wait.IsCompleted) Push("stage", stageText = "在后台运行");
                     }
                     exited = await wait;
                 }
@@ -1464,35 +1189,35 @@ namespace AmeLauncher
 
                 var report = await Task.Run(() => ConciergeService.BuildDepartureReceipt(session, code, duration.Elapsed));
                 report.Playback.Save();
-                playback = report.Playback.Lines.ToArray();
-                PlayerCareer.Invalidate();
 
-                if (!report.DisplayRestored) PushJine("屏幕方向尚未完全恢复，请检查显示器状态。");
-                else if (!exited || code != 0) PushJine($"游戏异常退出（0x{code:X8}），可点设置页「打开运行日志目录」排查。");
+                if (!report.DisplayRestored) PushJine("屏幕方向还没有恢复，请看一下显示器。");
+                else if (!stopping && (!exited || code != 0)) PushJine($"游戏意外退出（0x{code:X8}）。", ("打开日志", () => OpenFolder(LauncherPaths.LogsDir)));
                 else if (!string.IsNullOrEmpty(report.Playback.Warning)) PushJine(report.Playback.Warning);
             }
             catch (Exception ex)
             {
-                PushJine("启动发生异常：" + ex.Message);
+                LauncherLog.Write("[launch] " + ex);
+                PushJine("启动时出错：" + ex.Message);
             }
             finally
             {
                 game?.Dispose();
                 game = null;
+                gameTimer.Stop();
+                live = null;
                 PulseHost.NotifyGameExited();
-                launching = false;
-                stageText = "运行中";
+                launching = stopping = false;
                 if (WindowState == FormWindowState.Minimized) WindowState = originalState;
                 ReloadConfig();
                 try
                 {
                     PulseHost.SyncRulesToKernel(cfg.Pulse);
-                    topology = TopologyProbe.Probe();
-                    controller = topology.PulseControllers > 0 ? topology.PulseSummary : "";
+                    TakeMachine(TopologyProbe.Probe());
                 }
-                catch { }
-                PlayerCareer.Invalidate();
+                catch (Exception ex) { LauncherLog.Write("[devices] " + ex); }
                 PushState();
+                Push("config", null);
+                await PushScoresAsync();
                 if (library == null && !scanning) await ScanLibraryAsync();
             }
         }

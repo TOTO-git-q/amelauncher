@@ -272,7 +272,7 @@ namespace AmeLauncher
                     string version=p.TryGetValue("protocolVersion",out var versionValue)?versionValue as string:null;
                     if (version!="2025-03-26" && version!="2024-11-05" && version!="2025-11-25") version="2025-06-18";
                     return Reply(id,new {protocolVersion=version,capabilities=new {tools=new {},resources=new {}},
-                        serverInfo=new {name="AmeLauncher",version="1.0.0"}});
+                        serverInfo=new {name="AmeLauncher",version=AppInfo.Release+" "+AppInfo.Built}});
                 case "ping": return Reply(id,new {});
                 case "tools/list": return Reply(id,new {tools=new[] {
                     Tool("launcher_status","Read local readiness and current or previous play session."),

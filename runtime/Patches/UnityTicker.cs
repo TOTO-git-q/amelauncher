@@ -87,6 +87,7 @@ namespace AmeRuntime.Patches
         private void OnGUI()
         {
             ModHost.AmePluginHost.TickOnGui();
+            ScoreSaveTip.Draw(_suppressStrip == 0 && AmeRuntimeConfig.Current.Visuals.StatusStrip ? 44f : 12f);
 
             if (_suppressStrip > 0 || !AmeRuntimeConfig.Current.Visuals.StatusStrip || Event.current.type != EventType.Repaint) return;
             if (_stripStyle == null)

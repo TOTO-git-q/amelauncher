@@ -152,6 +152,14 @@ namespace AmeLauncher
             }
 
             if (!File.Exists(LauncherPaths.ConfigPath)) ConfigStore.Save(LauncherPaths.ConfigPath, cfg);
+            // Earlier saves go into the score book before the game writes to it. A failure is tried again next time
+            // and never keeps the game from starting.
+            try
+            {
+                string taken = PlayerCareer.Start(pkgDir, cfg);
+                if (taken != null) LauncherLog.Write("[scores] " + taken);
+            }
+            catch (Exception ex) { LauncherLog.Write("[scores] " + ex); }
             string calibration=DeviceProfiles.Session(cfg,topo);
             string cmdArgs = TopologyProbe.GameArguments(cfg.Display,topo);
 

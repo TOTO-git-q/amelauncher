@@ -13,6 +13,8 @@
 extern "C" void* __cdecl memset(void* dst, int val, size_t count);
 extern "C" void* __cdecl memcpy(void* dst, const void* src, size_t count);
 
+// ame.json has two more readers, runtime/AmeRuntimeConfig.cs and launcher/LauncherConfig.cs. The kernel takes only
+// what it acts on; tests/ConfigContractChecks.py fails when a key read here is unknown there or has another default.
 struct AmeUnifiedConfig {
     bool     loaded;
 
@@ -28,7 +30,7 @@ struct AmeUnifiedConfig {
     uint16_t aimeDbPort;          // network.aimeDb port (default 22345)
     bool     useHttps;            // network.useHttps
     char     keychip[32];         // network.keychip (e.g. "A63E-01E88888888")
-    char     platformId[32];      // network.platformId (e.g. "ACA1-01A99999999")
+    char     platformId[32];      // network.platformId (e.g. "ACA2-99A00000206")
     int32_t  regionCode;          // network.regionCode (1 = Japan)
 
     // Aime
@@ -39,8 +41,6 @@ struct AmeUnifiedConfig {
     bool     freePlay;            // gameplay.freePlay (default false)
 
     // Display / Exoskeleton
-    bool     singlePlayer;
-    int32_t  monitorIndex;
     char     pacer[32];           // singularity / waitable / scanline / native
     bool     singularityTearing;
     bool     singularityQueueAhead;
@@ -57,7 +57,6 @@ struct AmeUnifiedConfig {
     int32_t  audioBufferMs;
 
     // PULSE
-    bool     pulseAutoDiscover;
     char     pulseSerialTouchPort[32];
     uint32_t pulseSerialTouchBaud;
     char     pulseSerialLedPort[32];
@@ -244,13 +243,11 @@ static void AmeInitDefaultConfig() {
     g_ameCfg.aimeDbPort = 22345;
     g_ameCfg.useHttps = false;
     AmeCopyA(g_ameCfg.keychip, sizeof(g_ameCfg.keychip), "A63E-01E88888888");
-    AmeCopyA(g_ameCfg.platformId, sizeof(g_ameCfg.platformId), "ACA1-01A99999999");
+    AmeCopyA(g_ameCfg.platformId, sizeof(g_ameCfg.platformId), "ACA2-99A00000206");
     g_ameCfg.regionCode = 1;
     AmeCopyA(g_ameCfg.activeCard, sizeof(g_ameCfg.activeCard), "00000000000000000001");
     g_ameCfg.lockCredits = 22;
     g_ameCfg.freePlay = false;
-    g_ameCfg.singlePlayer = true;
-    g_ameCfg.monitorIndex = 0;
     AmeCopyA(g_ameCfg.pacer, sizeof(g_ameCfg.pacer), "singularity");
     g_ameCfg.singularityTearing = false;
     g_ameCfg.singularityQueueAhead = false;
@@ -259,7 +256,6 @@ static void AmeInitDefaultConfig() {
     g_ameCfg.selfHealHz = 60;
     AmeCopyA(g_ameCfg.audioMode, sizeof(g_ameCfg.audioMode), "exclusive");
     g_ameCfg.audioBufferMs = 4;
-    g_ameCfg.pulseAutoDiscover = true;
     g_ameCfg.pulseSerialTouchBaud = 115200;
     g_ameCfg.pulseSerialLedBaud = 115200;
     g_ameCfg.pulsePolarTouch = true;
@@ -439,9 +435,7 @@ static bool AmeLoadUnifiedConfig(HMODULE hSelf) {
         }
     }
     if (ds || AmeJsonFindKey(s, e, "display", &ds, &de)) {
-        AmeJsonReadBool(ds, de, "singlePlayer", &g_ameCfg.singlePlayer);
         int64_t v = 0;
-        if (AmeJsonReadInt(ds, de, "monitorIndex", &v)) g_ameCfg.monitorIndex = (int32_t)v;
         if (!AmeJsonReadString(ds, de, "pacer", g_ameCfg.pacer, sizeof(g_ameCfg.pacer))) {
             bool sing = true, exo = true;
             AmeJsonReadBool(ds, de, "singularity", &sing);
@@ -485,7 +479,6 @@ static bool AmeLoadUnifiedConfig(HMODULE hSelf) {
     // pulse
     const char* ps = nullptr, *pe = nullptr;
     if (AmeJsonFindKey(s, e, "pulse", &ps, &pe)) {
-        AmeJsonReadBool(ps, pe, "autoDiscover", &g_ameCfg.pulseAutoDiscover);
         AmeJsonReadString(ps, pe, "serialTouchPort", g_ameCfg.pulseSerialTouchPort, sizeof(g_ameCfg.pulseSerialTouchPort));
         int64_t baud = 0;
         if (AmeJsonReadInt(ps, pe, "serialTouchBaud", &baud) && baud >= 9600) g_ameCfg.pulseSerialTouchBaud = (uint32_t)baud;

@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Linq;
+using System.Reflection;
 using System.Text;
+using Ame.Packages;
 
 namespace AmeRuntime
 {
@@ -28,9 +32,10 @@ namespace AmeRuntime
         [JsonKey("keychip")]    public string Keychip { get; set; } = "";
         [JsonKey("subnet")]     public string Subnet { get; set; } = "192.168.172.0";
         [JsonKey("platformId")] public string PlatformId { get; set; } = "ACA2-99A00000206";
-        [JsonKey("serialNo")]   public string SerialNo { get; set; } = "ACAE01A99999999";
         [JsonKey("region")]     public int Region { get; set; } = 1;
         [JsonKey("useHttps")]   public bool UseHttps { get; set; }
+        // Login downloads in flight at once (LoginDownloads). 1 = the game's own one-by-one order.
+        [JsonKey("loginLanes")] public int LoginLanes { get; set; } = 4;
     }
 
     public sealed class AmeCardConfig
@@ -43,6 +48,8 @@ namespace AmeRuntime
     {
         [JsonKey("activeCard")] public string ActiveCard { get; set; }
         [JsonKey("cards")]      public AmeCardConfig[] Cards { get; set; }
+        // A real card reader's segatools aimeio DLL, in the game folder unless rooted; "" = none (CardReader).
+        [JsonKey("readerDll")]  public string ReaderDll { get; set; } = "hinata.dll";
     }
 
     public sealed class AmeDisplayConfig
@@ -65,6 +72,8 @@ namespace AmeRuntime
     {
         [JsonKey("exclusiveWasapi")] public bool ExclusiveWasapi { get; set; } = true;
         [JsonKey("bufferMs")]        public int BufferMs { get; set; } = 4;
+        // CRI server rate in Hz (CriServer); every sound start waits for one of its ticks. 0 = the scene's own rate.
+        [JsonKey("criServerHz")]     public int CriServerHz { get; set; } = 480;
     }
 
     public sealed class AmeTimingConfig
@@ -72,6 +81,10 @@ namespace AmeRuntime
         [JsonKey("adjustOffsetFrames")] public float AdjustOffsetFrames { get; set; } = 0f;
         [JsonKey("judgeOffsetFrames")]  public float JudgeOffsetFrames { get; set; } = 0f;
         [JsonKey("touchOffsetMs")]      public float TouchOffsetMs { get; set; } = 0f;
+        // Hold the score clock to the music (MusicClock). false = stock free-running stopwatch.
+        [JsonKey("musicLock")]          public bool MusicLock { get; set; } = true;
+        // Send each answer sound early with CRI pre-delay so it lands on time (AnswerSound). false = stock per-frame send.
+        [JsonKey("answerOnTime")]       public bool AnswerOnTime { get; set; } = true;
     }
 
     public sealed class AmeGameplayConfig
@@ -85,19 +98,18 @@ namespace AmeRuntime
         [JsonKey("quickRetry")]          public bool QuickRetry { get; set; } = true;
         [JsonKey("quickRetryWaitMs")]    public double QuickRetryWaitMs { get; set; } = 300;
         [JsonKey("fastTrackSkip")]       public bool FastTrackSkip { get; set; } = true;
-        [JsonKey("fastEndGame")]         public bool FastEndGame { get; set; } = true;
         [JsonKey("warningSkip")]         public bool WarningSkip { get; set; } = true;
         [JsonKey("categoryInput")]       public string CategoryInput { get; set; }
         [JsonKey("photoMode")]           public string PhotoMode { get; set; }
         [JsonKey("scoreAutoSave")]       public bool ScoreAutoSave { get; set; } = true;
+        // At login, send this server the bests made here on other channels or offline (ScoreKeeper, ScoreLedger).
+        [JsonKey("scoreCarryOver")]      public bool ScoreCarryOver { get; set; } = true;
+        // Offline mode: play on the bests and rating of the launcher's active card instead of an empty guest table.
+        [JsonKey("offlineScores")]       public bool OfflineScores { get; set; } = true;
         [JsonKey("levelDecimal")]        public bool LevelDecimal { get; set; } = true;
-        [JsonKey("flipCardDetails")]     public bool FlipCardDetails { get; set; } = true;
-        [JsonKey("chartFilter")]         public string ChartFilter { get; set; } = "all";
-        [JsonKey("quickSwipe")]          public bool QuickSwipe { get; set; } = true;
         [JsonKey("answerSoundOffsetMs")] public float AnswerSoundOffsetMs { get; set; } = 0f;
         [JsonKey("lockCredits")]         public int LockCredits { get; set; } = 22;
         [JsonKey("freeplay")]            public bool Freeplay { get; set; } = false;
-        [JsonKey("maimollerIo")]         public bool MaimollerIo { get; set; } = true;
     }
 
     public sealed class AmeVisualsConfig
@@ -106,7 +118,6 @@ namespace AmeRuntime
         [JsonKey("timingBar")]        public bool TimingBar { get; set; } = true;
         [JsonKey("statusStrip")]      public bool StatusStrip { get; set; } = true;
         [JsonKey("disableMask")]      public bool DisableMask { get; set; } = false;
-        [JsonKey("pixelLaundryBoot")] public bool PixelLaundryBoot { get; set; } = false;
     }
 
     public sealed class AmePulseRuleConfig
@@ -123,9 +134,8 @@ namespace AmeRuntime
 
     public sealed class AmePulseConfig
     {
-        [JsonKey("controllerKind")]  public string ControllerKind { get; set; } = "auto";
         [JsonKey("ledSync")]         public bool LedSync { get; set; } = true;
-        [JsonKey("fn1Action")]       public string Fn1Action { get; set; } = "menu.toggle";
+        [JsonKey("fn1Action")]       public string Fn1Action { get; set; } = "none";
         [JsonKey("fn2Action")]       public string Fn2Action { get; set; } = "none";
         [JsonKey("fn3Action")]       public string Fn3Action { get; set; } = "none";
         [JsonKey("keyboardMatrix")]  public bool KeyboardMatrix { get; set; } = true;
@@ -159,6 +169,7 @@ namespace AmeRuntime
                     AmeLog.Warn("Config load failed (using defaults)", ex);
                 }
                 Current = Complete(loaded ?? new AmeConfigRoot());
+                _wallet = WalletText(Current.Aime);
                 string offsets=Environment.GetEnvironmentVariable("AME_SESSION_CALIBRATION");
                 if (!string.IsNullOrEmpty(offsets) && offsets.Length<256)
                 {
@@ -224,10 +235,36 @@ namespace AmeRuntime
         }
 
         /// <summary>
-        /// Persists what the runtime owns, the per-mod settings under "mods", into ame.json.
-        /// The file is re-read and patched in place, so every other key, including ones only the
-        /// launcher or the native kernel understand (display.pacer, audio.mode, ...), stays as found.
+        /// What the launcher may change while the game runs, as the file has it now: the on-screen switches (visuals)
+        /// and the wallet.
         /// </summary>
+        /// <returns>True when the file has another wallet than before. A card picked in the game stays until then.</returns>
+        internal static bool TakeLive()
+        {
+            lock (Gate)
+            {
+                var fresh = Complete(AmeJson.Bind<AmeConfigRoot>(AmeJson.Parse(File.ReadAllText(ConfigPath, Encoding.UTF8))));
+                Current.Visuals = fresh.Visuals;
+                string wallet = WalletText(fresh.Aime);
+                if (wallet == _wallet) return false;
+                _wallet = wallet;
+                Current.Aime = fresh.Aime;
+                return true;
+            }
+        }
+
+        private static string _wallet = "";
+
+        /// <summary>The cards as name / access code pairs.</summary>
+        internal static IEnumerable<KeyValuePair<string, string>> Wallet() =>
+            (Current.Aime.Cards ?? Array.Empty<AmeCardConfig>()).Where(c => c != null).Select(c => new KeyValuePair<string, string>(c.Name, c.AccessCode));
+
+        /// <summary>The 20 digits of the card in use, or "".</summary>
+        internal static string ActiveCode => CardWallet.Active(Current.Aime.ActiveCard, Wallet());
+
+        private static string WalletText(AmeAimeConfig aime) => aime.ActiveCard + "\n" +
+            string.Join("\n", (aime.Cards ?? Array.Empty<AmeCardConfig>()).Where(c => c != null).Select(c => c.Name + "\t" + c.AccessCode));
+
         public static string ReadRawJson()
         {
             lock (Gate)
@@ -237,47 +274,33 @@ namespace AmeRuntime
             }
         }
 
+        /// <summary>
+        /// Changes keys of one section in ame.json and in <see cref="Current"/>. Every other key, including the ones
+        /// only the launcher or the native kernel understand (display.pacer, audio.mode, ...) and values that hold
+        /// for this session only, stays as it is.
+        /// </summary>
         public static bool PatchSection(string sectionName, IReadOnlyDictionary<string, string> updates)
         {
             if (string.IsNullOrWhiteSpace(sectionName) || updates == null) return false;
             lock (Gate)
             {
-                if (string.IsNullOrWhiteSpace(ConfigPath)) return false;
                 try
                 {
-                    JsonObject root = new JsonObject();
-                    bool bom = false;
-                    if (File.Exists(ConfigPath))
+                    var saved = ModPreferences.Update(ConfigPath, root =>
                     {
-                        byte[] raw = File.ReadAllBytes(ConfigPath);
-                        bom = raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF;
-                        int skip = bom ? 3 : 0;
-                        root = AmeJson.Parse(Encoding.UTF8.GetString(raw, skip, raw.Length - skip)) as JsonObject
-                               ?? new JsonObject();
-                    }
-                    JsonObject sec = root.GetOrAddObject(sectionName, ignoreCase: true);
-                    foreach (var kv in updates)
+                        JsonObject section = root.GetOrAddObject(sectionName, ignoreCase: true);
+                        foreach (var kv in updates)
+                            if (!string.IsNullOrWhiteSpace(kv.Key)) section.Set(kv.Key, Typed(section, kv.Key, kv.Value ?? ""), ignoreCase: true);
+                    });
+                    var fresh = Complete(AmeJson.Bind<AmeConfigRoot>(saved));
+                    var home = Keyed(typeof(AmeConfigRoot), sectionName);
+                    if (home == null || !home.PropertyType.IsClass) return true;
+                    if (home.PropertyType.IsGenericType) { home.SetValue(Current, home.GetValue(fresh, null), null); return true; }
+                    foreach (string key in updates.Keys)
                     {
-                        if (string.IsNullOrWhiteSpace(kv.Key)) continue;
-                        string v = kv.Value ?? "";
-                        if (string.Equals(v, "true", StringComparison.OrdinalIgnoreCase)) sec.Set(kv.Key, true, ignoreCase: true);
-                        else if (string.Equals(v, "false", StringComparison.OrdinalIgnoreCase)) sec.Set(kv.Key, false, ignoreCase: true);
-                        else if (double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double num) && v.Length < 20 && !(v.Length == 20))
-                            sec.Set(kv.Key, num, ignoreCase: true);
-                        else sec.Set(kv.Key, v, ignoreCase: true);
+                        var property = Keyed(home.PropertyType, key);
+                        if (property != null) property.SetValue(home.GetValue(Current, null), property.GetValue(home.GetValue(fresh, null), null), null);
                     }
-                    string jsonOut = AmeJson.Write(root);
-                    string tmp = $"{ConfigPath}.{System.Diagnostics.Process.GetCurrentProcess().Id}.{Guid.NewGuid():N}.tmp";
-                    try
-                    {
-                        File.WriteAllText(tmp, jsonOut, new UTF8Encoding(bom));
-                        if (File.Exists(ConfigPath)) File.Replace(tmp, ConfigPath, null, true);
-                        else File.Move(tmp, ConfigPath);
-                    }
-                    finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
-
-                    var reloaded = AmeJson.Bind<AmeConfigRoot>(root);
-                    if (reloaded != null) Current = Complete(reloaded);
                     return true;
                 }
                 catch (Exception ex)
@@ -288,56 +311,52 @@ namespace AmeRuntime
             }
         }
 
+        private static PropertyInfo Keyed(Type type, string key)
+        {
+            foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                if (Attribute.GetCustomAttribute(property, typeof(JsonKeyAttribute)) is JsonKeyAttribute name &&
+                    string.Equals(name.Name, key, StringComparison.OrdinalIgnoreCase)) return property;
+            return null;
+        }
+
+        // A key the file already has as text stays text (a card may be called "123"); a new one becomes
+        // true/false or a number when it reads like one.
+        private static object Typed(JsonObject section, string key, string text)
+        {
+            foreach (var item in section.Items)
+                if (string.Equals(item.Key, key, StringComparison.OrdinalIgnoreCase) && item.Value is string) return text;
+            if (bool.TryParse(text, out bool flag)) return flag;
+            if (text.Length < 20 && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double number) &&
+                !double.IsNaN(number) && !double.IsInfinity(number))
+                return new JsonNumber(number.ToString("R", CultureInfo.InvariantCulture));
+            return text;
+        }
+
         public static bool UpsertAimeCard(string name, string accessCode, bool makeActive, Action<string> onTap)
         {
             lock (Gate)
             {
-                if (string.IsNullOrWhiteSpace(ConfigPath)) return false;
                 try
                 {
-                    JsonObject root = new JsonObject();
-                    bool bom = false;
-                    if (File.Exists(ConfigPath))
+                    string shown = name;
+                    var saved = ModPreferences.Update(ConfigPath, root =>
                     {
-                        byte[] raw = File.ReadAllBytes(ConfigPath);
-                        bom = raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF;
-                        int skip = bom ? 3 : 0;
-                        root = AmeJson.Parse(Encoding.UTF8.GetString(raw, skip, raw.Length - skip)) as JsonObject
-                               ?? new JsonObject();
-                    }
-                    JsonObject aimeObj = root.GetOrAddObject("aime", ignoreCase: true);
-                    var list = new List<AmeCardConfig>(Current.Aime?.Cards ?? Array.Empty<AmeCardConfig>());
-                    int existing = list.FindIndex(c => c != null &&
-                        (string.Equals(c.AccessCode, accessCode, StringComparison.OrdinalIgnoreCase) ||
-                         string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)));
-                    if (existing >= 0) list[existing] = new AmeCardConfig { Name = name, AccessCode = accessCode };
-                    else list.Add(new AmeCardConfig { Name = name, AccessCode = accessCode });
-
-                    var arr = new List<object>();
-                    foreach (var c in list)
-                    {
-                        if (c == null || string.IsNullOrWhiteSpace(c.AccessCode)) continue;
-                        var item = new JsonObject();
-                        item.Set("name", c.Name ?? "");
-                        item.Set("accessCode", c.AccessCode);
-                        arr.Add(item);
-                    }
-                    aimeObj.Set("cards", arr, ignoreCase: true);
-                    if (makeActive) aimeObj.Set("activeCard", name, ignoreCase: true);
-
-                    string tmp = $"{ConfigPath}.{System.Diagnostics.Process.GetCurrentProcess().Id}.{Guid.NewGuid():N}.tmp";
-                    try
-                    {
-                        File.WriteAllText(tmp, AmeJson.Write(root), new UTF8Encoding(bom));
-                        if (File.Exists(ConfigPath)) File.Replace(tmp, ConfigPath, null, true);
-                        else File.Move(tmp, ConfigPath);
-                    }
-                    finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
-
-                    Current.Aime.Cards = list.ToArray();
+                        JsonObject aime = root.GetOrAddObject("aime", ignoreCase: true);
+                        var cards = aime.TryGet("cards", out object raw) && raw is List<object> list ? list : new List<object>();
+                        string Text(JsonObject card, string key) => card.TryGet(key, out object v) ? v as string ?? "" : "";
+                        shown = CardWallet.FreeName(name, accessCode, cards.OfType<JsonObject>()
+                            .Select(c => new KeyValuePair<string, string>(Text(c, "name"), Text(c, "accessCode"))));
+                        var held = cards.OfType<JsonObject>().FirstOrDefault(c => CardWallet.Digits(Text(c, "accessCode")) == CardWallet.Digits(accessCode));
+                        if (held == null) cards.Add(held = new JsonObject());
+                        held.Set("name", shown);
+                        held.Set("accessCode", accessCode);
+                        aime.Set("cards", cards, ignoreCase: true);
+                        if (makeActive) aime.Set("activeCard", shown, ignoreCase: true);
+                    });
+                    Current.Aime.Cards = Complete(AmeJson.Bind<AmeConfigRoot>(saved)).Aime.Cards;
                     if (makeActive)
                     {
-                        Current.Aime.ActiveCard = name;
+                        Current.Aime.ActiveCard = shown;
                         onTap?.Invoke(accessCode);
                     }
                     return true;
@@ -347,58 +366,6 @@ namespace AmeRuntime
                     AmeLog.Warn("UpsertAimeCard failed", ex);
                     return false;
                 }
-            }
-        }
-
-        public static bool Save()
-        {
-            lock (Gate) return SaveLocked();
-        }
-
-        private static bool SaveLocked()
-        {
-            if (string.IsNullOrWhiteSpace(ConfigPath)) return false;
-            try
-            {
-                JsonObject root = new JsonObject();
-                bool bom = false;
-                if (File.Exists(ConfigPath))
-                {
-                    byte[] raw = File.ReadAllBytes(ConfigPath);
-                    bom = raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF;
-                    int skip = bom ? 3 : 0;
-                    root = AmeJson.Parse(Encoding.UTF8.GetString(raw, skip, raw.Length - skip)) as JsonObject
-                           ?? throw new FormatException("ame.json is not a JSON object");
-                }
-
-                if (Current.Mods.Count > 0)
-                {
-                    JsonObject mods = root.GetOrAddObject("mods");
-                    foreach (var mod in Current.Mods)
-                    {
-                        if (mod.Value == null) continue;
-                        JsonObject section = mods.GetOrAddObject(mod.Key, ignoreCase: true);
-                        foreach (var kv in mod.Value) section.Set(kv.Key, kv.Value ?? "", ignoreCase: true);
-                    }
-                }
-
-                string tmp = $"{ConfigPath}.{System.Diagnostics.Process.GetCurrentProcess().Id}.{Guid.NewGuid():N}.tmp";
-                try
-                {
-                    File.WriteAllText(tmp, AmeJson.Write(root), new UTF8Encoding(bom));
-                    if (File.Exists(ConfigPath)) File.Replace(tmp, ConfigPath, null, true);
-                    else File.Move(tmp, ConfigPath);
-                }
-                finally
-                {
-                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-                }
-                return true;
-            }
-            catch (Exception ex)
-            {
-                AmeLog.Warn("Config save failed", ex);
-                return false;
             }
         }
     }

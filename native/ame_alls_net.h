@@ -884,6 +884,40 @@ static bool AmeAllsAimeRegisterSync(const char* host, uint16_t port,
     return true;
 }
 
+// A FeliCa card (phone, transit card, Amusement IC) has no access code of its own: the AimeDB keeps one for its IDm
+// (FeliCaLookup2, the request ALLS sends for such a card). 0 = code in outLuid, 1 = no valid reply, 2 = no code.
+static int AmeAllsAimeFelicaLookup2Sync(const char* host, uint16_t port,
+                                        const char* gameId, const char* keychipShort,
+                                        const uint8_t idm[8], const uint8_t pmm[8], uint8_t outLuid[10])
+{
+    uint8_t req[0x70];
+    memset(req, 0, sizeof(req));
+    req[0] = 0x3E; req[1] = 0xA1;
+    req[2] = 0x03; req[3] = 0x01;
+    req[4] = 0x11; req[5] = 0x00; // FeliCaLookup2Request
+    req[6] = 0x70; req[7] = 0x00;
+    for (int i = 0; i < 4 && gameId[i]; i++) req[0x0A + i] = (uint8_t)gameId[i];
+    for (int i = 0; i < 11 && keychipShort[i]; i++) req[0x14 + i] = (uint8_t)keychipShort[i];
+    memcpy(req + 0x30, idm, 8);   // random[16] at 0x20 left zero; IDm and PMm big-endian as read off the card
+    memcpy(req + 0x38, pmm, 8);
+
+    uint8_t rsp[512];
+    size_t rspLen = 0;
+    if (!AmeAllsAimeDbExchange(host, port, req, sizeof(req), rsp, sizeof(rsp), &rspLen)) return 1;
+    uint16_t cmd = (uint16_t)(rsp[4] | (rsp[5] << 8));
+    uint16_t status = (uint16_t)(rsp[8] | (rsp[9] << 8));
+    if (cmd != 0x0012u || status != 1u || rspLen < 0x36) return 1;
+    bool any = false;
+    for (int i = 0; i < 10; i++) {                  // user_id, relation1, relation2, then access_code at 0x2C
+        uint8_t b = rsp[0x2C + i];
+        if ((b >> 4) > 9 || (b & 15) > 9) return 2;
+        if (b) any = true;
+    }
+    if (!any) return 2;
+    memcpy(outLuid, rsp + 0x2C, 10);
+    return 0;
+}
+
 // Deterministic collision-free offline AimeID (10,000,000 .. 99,999,998)
 static uint32_t AmeAllsOfflineAimeId(const char* digits20) {
     uint32_t h = 2166136261u;

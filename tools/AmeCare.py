@@ -24,9 +24,11 @@ CORE = frozenset((
     'runtime/Ame.Api.dll', 'runtime/Ame.Api.Unity.dll', 'runtime/Mono.Cecil.dll',
     'runtime/MonoMod.RuntimeDetour.dll', 'runtime/MonoMod.Utils.dll', 'runtime/SinMod.Api.dll',
     'runtime/native/Live2DCubismCore.dll',
-    'ui/index.html', 'ui/app.js', 'ui/app.css', 'ui/bridge.js', 'ui/style.css',
-    'ui/icon.ico', 'ui/icon.png', 'ui/logo.png'
+    'ui/index.html', 'ui/bridge.js', 'ui/app.js', 'ui/songs.js', 'ui/scores.js', 'ui/controller.js',
+    'ui/settings.js', 'ui/app.css', 'ui/kit/ngo.css', 'ui/icon.ico', 'ui/icon.png', 'ui/logo.png'
 ))
+# Whatever else the page's folder holds belongs to the program too: pictures, fonts, scripts of other versions.
+PAGE = re.compile(r'ui/(?:[A-Za-z0-9_-]+/){0,2}[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:html|js|css|png|svg|ico|woff2)')
 PACKAGES = {
     'ngo-style': 'NgoStyle.dll', 'partner-live2d': 'PartnerLive2D.dll',
     'ngo-plates': 'NgoPlates.dll', 'maimai-pet': 'MaimaiPet.dll',
@@ -189,7 +191,7 @@ def cli(dist, *args):
 
 
 def scope_of(name):
-    if name in CORE:
+    if name in CORE or PAGE.fullmatch(name):
         return 'core'
     parts = name.split('/')
     if len(parts) == 3 and parts[0] == 'mods' and parts[1] in PACKAGES:
@@ -219,8 +221,13 @@ def check_set(kind, files):
                     '插件缺少清单或程序集')
 
 
+def page_files(dist):
+    names = (f.relative_to(dist).as_posix() for f in child(dist, 'ui').rglob('*') if f.is_file())
+    return {n for n in names if PAGE.fullmatch(n)}
+
+
 def binaries(dist, plugin):
-    source = {} if plugin else {n: child(dist, n) for n in CORE}
+    source = {} if plugin else {n: child(dist, n) for n in CORE | page_files(dist)}
     for name, dll in PACKAGES.items():
         if plugin and plugin != name:
             continue

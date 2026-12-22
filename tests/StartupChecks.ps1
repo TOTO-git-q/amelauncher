@@ -187,9 +187,9 @@ $check=[AmeLauncher.ConfigStore]::ToJson($cfg)|ConvertFrom-Json
 Assert-Startup ($check.network.mode -eq 'online' -and $check.gameplay.scoreAutoSave -and !$check.gameplay.freeplay) 'Network / score mode changed'
 Assert-Startup (!$check.gameplay.infiniteFreedomTime -and $check.gameplay.freedomTimeSeconds -eq 390 -and $check.futureKey -eq 'untouched') 'Play preferences changed'
 if ($Loopback) {
-    # A local listener proves that offline preflight never connects. The positive
+    # A local listener proves that an offline channel never connects. The positive
     # control also uses loopback and contacts no configured service.
-    $services=$asm.GetType('AmeLauncher.ConciergeService',$true).GetMethod('ProbeServicesAsync',$flags)
+    $reach=$asm.GetType('AmeLauncher.ConciergeService',$true).GetMethod('ReachAsync',$flags)
     $listener=New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback,0)
     try {
         $listener.Start()
@@ -197,12 +197,11 @@ if ($Loopback) {
         $net=New-Object AmeLauncher.AmeNetwork
         $net.Server=$net.AimeDb=$local
         $net.Mode='OFFLINE'
-        $state=New-Object AmeLauncher.ConciergePreflightDto
-        $task=$services.Invoke($null,@($net.PSObject.BaseObject,$state.PSObject.BaseObject))
-        Assert-Startup ($task.Result -and !$listener.Pending() -and $state.ServerRttMs -eq -1 -and $state.AimeRttMs -eq -1) 'Offline made a connection'
+        $times=$reach.Invoke($null,@($net.PSObject.BaseObject)).Result
+        Assert-Startup (!$listener.Pending() -and $times[0] -eq -1 -and $times[1] -eq -1) 'Offline made a connection'
         $net.Mode='online'
-        $task=$services.Invoke($null,@($net.PSObject.BaseObject,$state.PSObject.BaseObject))
-        Assert-Startup (!$task.Result -and $listener.Pending() -and $state.ServerRttMs -ge 0 -and $state.AimeRttMs -ge 0) 'Online preflight did not reach both local endpoints'
+        $times=$reach.Invoke($null,@($net.PSObject.BaseObject)).Result
+        Assert-Startup ($listener.Pending() -and $times[0] -ge 0 -and $times[1] -ge 0) 'Online check did not reach both local endpoints'
     } finally { $listener.Stop() }
 }
 "PASS $script:count page ownership, direct, manager, already running, Bluetooth / serial, network and mode checks"

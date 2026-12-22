@@ -167,23 +167,64 @@ namespace AmeRuntime.Patches
         [DllImport("ame_kernel.dll", CharSet = CharSet.Unicode)]
         private static extern void AmeAllsSetActiveCard(string accessCode20);
 
+        [DllImport("ame_kernel.dll")]
+        private static extern void AmeAllsTriggerScan();
+
         internal static void PollHotkeys()
         {
-            if (Input.GetKeyDown(KeyCode.F6))
+            // On the login screen F6 holds the active card to the reader, as Enter does (SinMod's habit).
+            if (!Input.GetKeyDown(KeyCode.F6)) return;
+            if (AtLogin) SwipeActiveCard();
+            else NextCard();
+        }
+
+        private static bool AtLogin => ModHost.AmePluginHost.Lifecycle?.CurrentPhase == SinMod.Api.GamePhase.Entry;
+
+        // Elsewhere a tap would wait in the reader and log somebody in at the next credit.
+        internal static void SwipeAtLogin() { if (AtLogin) SwipeActiveCard(); }
+
+        internal static void NextCard()
+        {
+            var cards = AmeRuntimeConfig.Current.Aime?.Cards;
+            if (cards == null || cards.Length < 2) return;
+            _activeCardIndex = (_activeCardIndex + 1) % cards.Length;
+            var next = cards[_activeCardIndex];
+            if (next == null || string.IsNullOrWhiteSpace(next.AccessCode)) return;
+            AmeRuntimeConfig.Current.Aime.ActiveCard = next.Name;
+            try { AmeAllsSetActiveCard(next.AccessCode); } catch { }
+            AmeLog.Info($"[Aime] Switched active card -> {next.Name}");
+            // The launcher shows the scores of the card in use, so it has to know.
+            System.Threading.Tasks.Task.Run(() => AmeRuntimeConfig.PatchSection("aime", new Dictionary<string, string> { ["activeCard"] = next.Name }));
+        }
+
+        /// <summary>The launcher changed the wallet: the next tap is the card it chose.</summary>
+        internal static void TakeWallet()
+        {
+            InitActiveCardIndex();
+            string code = AmeRuntimeConfig.ActiveCode;
+            if (code.Length == 0) return;
+            try
             {
-                if (ModHost.AmePluginHost.Actions != null && ModHost.AmePluginHost.Actions.TryInvoke("aime.toggle", 0))
-                    return;
-                var cards = AmeRuntimeConfig.Current.Aime?.Cards;
-                if (cards == null || cards.Length < 2) return;
-                _activeCardIndex = (_activeCardIndex + 1) % cards.Length;
-                var next = cards[_activeCardIndex];
-                if (next != null && !string.IsNullOrWhiteSpace(next.AccessCode))
-                {
-                    AmeRuntimeConfig.Current.Aime.ActiveCard = next.Name;
-                    try { AmeAllsSetActiveCard(next.AccessCode); } catch { }
-                    AmeLog.Info($"[Aime] Switched active card via F6 -> {next.Name}");
-                }
+                AmeAllsSetActiveCard(code);
+                AmeLog.Info($"[Aime] wallet changed in the launcher, active card -> {ActiveCardLabel}");
             }
+            catch (Exception ex) { AmeLog.Warn("[Aime] wallet change not passed on", ex); }
+        }
+
+        private static void SwipeActiveCard()
+        {
+            var aime = AmeRuntimeConfig.Current.Aime;
+            var cards = aime?.Cards;
+            var card = cards?.FirstOrDefault(c => c != null && c.Name == aime.ActiveCard && !string.IsNullOrWhiteSpace(c.AccessCode))
+                       ?? cards?.FirstOrDefault(c => c != null && !string.IsNullOrWhiteSpace(c.AccessCode));
+            if (card == null) { AmeLog.Info("[Aime] F6: no card with a 20-digit access code in ame.json"); return; }
+            try
+            {
+                AmeAllsSetActiveCard(card.AccessCode);
+                AmeAllsTriggerScan();
+                AmeLog.Info($"[Aime] F6 card tap -> {card.Name}");
+            }
+            catch (Exception ex) { AmeLog.Warn("[Aime] F6 card tap failed", ex); }
         }
 
         private static bool ReturnTrue(ref bool __result) { __result = true; return false; }

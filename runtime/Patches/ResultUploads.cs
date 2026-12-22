@@ -11,7 +11,7 @@ namespace AmeRuntime.Patches
         private readonly HashSet<string> _scheduled = new HashSet<string>();
         private readonly HashSet<string> _savedLogs = new HashSet<string>();
         private Action _resume;
-        private bool _busy;
+        private bool _busy, _roundFailed;
         private int _generation;
 
         internal void Reset()
@@ -22,41 +22,62 @@ namespace AmeRuntime.Patches
             _scheduled.Clear();
             _savedLogs.Clear();
             _resume = null;
+            _roundFailed = false;
+            ScoreSaveTip.Hide();
         }
 
         internal void Enqueue(int player, int track, Func<bool, Action<bool>, Action> prepare)
         {
             string key = player + ":" + track;
             if (!_scheduled.Add(key)) return;
-            Prepare(false);
-            Prepare(true);
+            string label = $"[ScoreAutoSave] player={player} track={track} kind=";
+            ScoreSaveTip.Saving("成绩保存中…", null);
+            Add(label + "playlog", done => prepare(false, done), () => _savedLogs.Add(key));
+            Add(label + "profile", done => prepare(true, done), null);
+        }
 
-            void Prepare(bool snapshot)
+        // A profile upload with no playlog, e.g. bests carried over from an earlier session.
+        internal void EnqueueProfile(string label, string tip, string doneTip, Func<Action<bool>, Action> prepare)
+        {
+            ScoreSaveTip.Saving(tip, doneTip);
+            Add(label, prepare, null);
+        }
+
+        private void Add(string label, Func<Action<bool>, Action> prepare, Action accepted)
+        {
+            int generation = _generation;
+            bool finished = false;
+            void Finish(bool ok)
             {
-                int generation = _generation;
-                string label = $"[ScoreAutoSave] player={player} track={track} kind={(snapshot ? "profile" : "playlog")}";
-                bool finished = false;
-                void Finish(bool ok)
-                {
-                    if (finished || generation != _generation) return;
-                    finished = true;
-                    if (ok && !snapshot) _savedLogs.Add(key);
-                    if (ok) AmeLog.Info(label + " ok=True");
-                    else AmeLog.Warn(label + " ok=False; native final save still required");
-                    _busy = false;
-                    Pump();
-                }
+                if (finished || generation != _generation) return;
+                finished = true;
+                if (ok) accepted?.Invoke();
+                if (ok) AmeLog.Info(label + " ok=True");
+                else AmeLog.Warn(label + " ok=False; native final save still required");
+                _roundFailed |= !ok;
+                _busy = false;
+                Pump();
+                if (_busy || _pending.Count != 0) return;
+                ScoreSaveTip.Settled(!_roundFailed);
+                _roundFailed = false;
+            }
 
-                try
+            try
+            {
+                Action start = prepare(Finish);
+                _pending.Enqueue(() =>
                 {
-                    Action start = prepare(snapshot, Finish);
-                    _pending.Enqueue(() =>
-                    {
-                        try { start(); }
-                        catch (Exception ex) { AmeLog.Warn(label + " send failed", ex); Finish(false); }
-                    });
-                }
-                catch (Exception ex) { AmeLog.Warn(label + " preparation failed", ex); }
+                    try { start(); }
+                    catch (Exception ex) { AmeLog.Warn(label + " send failed", ex); Finish(false); }
+                });
+            }
+            catch (Exception ex)
+            {
+                AmeLog.Warn(label + " preparation failed", ex);
+                _roundFailed = true;
+                if (_busy || _pending.Count != 0) return;
+                ScoreSaveTip.Settled(false);
+                _roundFailed = false;
             }
         }
 

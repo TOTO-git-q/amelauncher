@@ -31,16 +31,42 @@ namespace Ame.Packages
                 ?? throw new InvalidDataException("配置文件格式错误。");
         }
 
-        internal static void Write(string path, string id, IReadOnlyDictionary<string, string> changes)
+        /// <summary>
+        /// The only way ame.json is written. The game and the launcher both save to it while the other runs, so a
+        /// change reads the file again, touches its own keys and puts the rest back as found. A file that cannot be
+        /// read is never overwritten.
+        /// </summary>
+        /// <returns>The document as saved.</returns>
+        internal static JsonObject Update(string path, Action<JsonObject> change)
         {
-            if (!PackagePaths.IsId(id) || changes == null || string.IsNullOrEmpty(path))
-                throw new ArgumentException("请检查插件 ID 和配置。");
+            if (string.IsNullOrEmpty(path)) throw new ArgumentException("没有配置文件路径。");
             using var gate = new Mutex(false, @"Local\AmeLauncher.ModPreferences");
-            try { if (!gate.WaitOne(2500)) throw new IOException("插件配置正忙。"); }
+            try { if (!gate.WaitOne(2500)) throw new IOException("配置文件正忙。"); }
             catch (AbandonedMutexException) { }
             try
             {
                 var root = Document(path, out bool bom);
+                change(root);
+                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
+                try
+                {
+                    File.WriteAllText(temp, AmeJson.Write(root), new UTF8Encoding(bom));
+                    if (File.Exists(path)) File.Replace(temp, path, null, true);
+                    else File.Move(temp, path);
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
+                return root;
+            }
+            finally { gate.ReleaseMutex(); }
+        }
+
+        internal static void Write(string path, string id, IReadOnlyDictionary<string, string> changes)
+        {
+            if (!PackagePaths.IsId(id) || changes == null || string.IsNullOrEmpty(path))
+                throw new ArgumentException("请检查插件 ID 和配置。");
+            Update(path, root =>
+            {
                 if (root.TryGet("mods", out var existing) && existing != null && !(existing is JsonObject))
                     throw new InvalidDataException("插件配置格式错误，未覆盖。");
                 var sectionRoot = root.GetOrAddObject("mods");
@@ -53,17 +79,7 @@ namespace Ame.Packages
                     if (string.IsNullOrWhiteSpace(item.Key)) throw new InvalidDataException("配置项缺少名称。");
                     section.Set(item.Key, item.Value ?? "", true);
                 }
-                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
-                try
-                {
-                    File.WriteAllText(temp, AmeJson.Write(root), new UTF8Encoding(bom));
-                    if (File.Exists(path)) File.Replace(temp, path, null, true);
-                    else File.Move(temp, path);
-                }
-                finally { if (File.Exists(temp)) File.Delete(temp); }
-            }
-            finally { gate.ReleaseMutex(); }
+            });
         }
     }
 }

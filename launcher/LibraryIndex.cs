@@ -60,7 +60,7 @@ namespace AmeLauncher
     // output as paths or as authority for which files may be mounted.
     internal sealed class LibraryIndex
     {
-        private const int Schema=0x414D4502, Max=100000, MaxBytes=64*1024*1024;
+        private const int Schema=0x414D4503, Max=100000, MaxBytes=64*1024*1024;
         private sealed class Row
         {
             internal string Stamp;
@@ -80,7 +80,7 @@ namespace AmeLauncher
             _verify=verify;
             try
             {
-                _file=Path.Combine(LocalStore.DirectoryFor("cache"),"catalog-v2.bin");
+                _file=Path.Combine(LocalStore.DirectoryFor("cache"),"catalog-v3.bin");
                 if (!File.Exists(_file) || verify) return;
                 if (!MusicLibrary.Plain(_file)) throw new InvalidDataException();
                 using var f=new FileStream(_file,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete);
@@ -125,13 +125,13 @@ namespace AmeLauncher
             if (song==null)return;
             w.Write(song.id); w.Write(song.cue); w.Write(song.MovieId.HasValue);
             if (song.MovieId.HasValue) w.Write(song.MovieId.Value);
-            w.Write(song.custom);
+            w.Write(song.custom); w.Write(song.Long); w.Write(song.Added); Text(w,song.AddedName);
             Text(w,song.title);Text(w,song.artist);Text(w,song.genre);Text(w,song.bpm);
             Text(w,song.identity);Text(w,song.version);
             w.Write(song.levels.Count);
             foreach(var chart in song.levels)
             {
-                w.Write(chart.slot);
+                w.Write(chart.slot); w.Write(chart.Notes);
                 Text(w,chart.level);Text(w,chart.designer);Text(w,chart.FileName);Text(w,chart.key);
             }
         }
@@ -139,13 +139,13 @@ namespace AmeLauncher
         {
             if(!r.ReadBoolean())return null;
             var song=new Track { id=r.ReadInt32(),cue=r.ReadInt32(),MovieId=r.ReadBoolean()?r.ReadInt32():(int?)null,
-                custom=r.ReadBoolean(),title=Text(r),artist=Text(r),genre=Text(r),bpm=Text(r),identity=Text(r),version=Text(r) };
+                custom=r.ReadBoolean(),Long=r.ReadBoolean(),Added=r.ReadInt32(),AddedName=Text(r),title=Text(r),artist=Text(r),genre=Text(r),bpm=Text(r),identity=Text(r),version=Text(r) };
             if (song.id<0 || song.id>999999)throw new InvalidDataException();
             int n=r.ReadInt32();
             if (n<1 || n>64)throw new InvalidDataException();
             for (int i=0;i<n;i++)
             {
-                var level=new Track.Difficulty {slot=r.ReadInt32(),level=Text(r),designer=Text(r),FileName=Text(r),key=Text(r)};
+                var level=new Track.Difficulty {slot=r.ReadInt32(),Notes=r.ReadInt32(),level=Text(r),designer=Text(r),FileName=Text(r),key=Text(r)};
                 if (level.FileName!=Path.GetFileName(level.FileName) || !level.FileName.EndsWith(".ma2",StringComparison.OrdinalIgnoreCase) ||
                     level.FileName.Contains(":"))throw new InvalidDataException();
                 song.levels.Add(level);
@@ -250,6 +250,7 @@ namespace AmeLauncher
                     data.WriteTo(f);
                     f.Write(check,0,check.Length);
                 });
+                File.Delete(Path.Combine(Path.GetDirectoryName(_file),"catalog-v2.bin"));
             }
             catch(Exception ex) when (LocalStore.Recoverable(ex)) { Failed=true; }
         }

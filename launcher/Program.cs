@@ -11,7 +11,6 @@ namespace AmeLauncher
             AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling",false);
             AppContext.SetSwitch("Switch.System.IO.BlockLongPaths",false);
             if (args.Length==1 && args[0]=="--mcp") { McpDiagnostics.Run(); return; }
-            if (LauncherSystemTools.TryForwardOAuth(args)) return;
             if (LocalCommands.Handle(args))return;
             using var instance = new System.Threading.Mutex(true,@"Local\AmeLauncher.Desktop",out bool first);
             if (!first)

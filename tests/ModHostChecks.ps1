@@ -1,3 +1,4 @@
+param([string]$Dist=(Join-Path (Split-Path $PSScriptRoot -Parent) 'dist'))
 $ErrorActionPreference='Stop'
 $base=Split-Path $PSScriptRoot -Parent
 $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -5,7 +6,6 @@ $root=Join-Path $PSScriptRoot ("ame-host-"+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
 Push-Location -LiteralPath $root
 try {
-  $dist=Join-Path $base 'dist'
   foreach ($file in 'Ame.Api','Ame.Api.Unity','AmeRuntime','0Harmony','MonoMod.RuntimeDetour','MonoMod.Utils','Mono.Cecil','SinMod.Api'){
     Copy-Item -LiteralPath "$dist\runtime\$file.dll" -Destination .
   }

@@ -39,11 +39,13 @@ namespace AmeLauncher
         internal static bool ActivateGame(out bool running)
         {
             var games=Process.GetProcessesByName("Sinmai");
-            running=games.Length>0;
+            running=false;
             try
             {
                 foreach (var game in games)
                 {
+                    if (!ConciergeService.IsLiveProcess(game)) continue;
+                    running=true;
                     try
                     {
                         if (!IsOurGame(game.Id)) continue;

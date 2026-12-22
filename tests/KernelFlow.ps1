@@ -1,6 +1,6 @@
 # Offline by default. -SilentEndpoint additionally verifies a real shared
 # stream with only zero-valued samples. No game or sign-in is required.
-param([switch]$SilentEndpoint,[string]$CheckDisplay='')
+param([switch]$SilentEndpoint,[string]$CheckDisplay='',[string]$Dist=(Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'))
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $llvm=@($env:LLVM_BIN,'C:\Program Files\LLVM\bin','C:\LLVM\bin') |
@@ -12,7 +12,7 @@ $plan=$env:AME_SESSION_SOUND
 $display=$env:AME_CHECK_DISPLAY
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
-    $rt=[Reflection.Assembly]::LoadFrom((Join-Path $root 'dist\runtime\AmeRuntime.dll'))
+    $rt=[Reflection.Assembly]::LoadFrom((Join-Path $Dist 'runtime\AmeRuntime.dll'))
     foreach($row in @(@('ExoStateV6',64),@('PlaybackTimeline',160),@('PlaybackSnapshot',256))) {
         $type=$rt.GetType('AmeRuntime.'+$row[0],$true)
         if ([Runtime.InteropServices.Marshal]::SizeOf([type]$type) -ne $row[1]) {throw ('ABI '+$row[0])}

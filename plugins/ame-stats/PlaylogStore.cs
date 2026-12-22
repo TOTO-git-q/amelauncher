@@ -59,6 +59,27 @@ namespace AmeStats
         public uint PlayCount;
     }
 
+    internal sealed class PlayOwner
+    {
+        public ulong UserId;
+        public bool IsGuest;
+        public string ServerHost;
+
+        // Main thread only. Host only: the path of a game server address can carry a token.
+        internal static PlayOwner Capture(CapturedPlayerSnapshot snap)
+        {
+            if (snap == null) return null;
+            string host = "";
+            try
+            {
+                string uri = Singleton<OperationManager>.Instance?.GetBaseUri();
+                if (!string.IsNullOrEmpty(uri) && Uri.TryCreate(uri, UriKind.Absolute, out var parsed)) host = parsed.Host;
+            }
+            catch { }
+            return new PlayOwner { UserId = snap.UserId, IsGuest = snap.IsGuest, ServerHost = host };
+        }
+    }
+
     internal sealed class CapturedPlayerSnapshot
     {
         public string CapturedAtUtc;
@@ -236,7 +257,8 @@ namespace AmeStats
                 snap.CombinedB50.AddRange(snap.DxTop15);
             }
 
-            radar = StatsAnalytics.ComputeTopRadar(user, dm, 15);
+            // A guest's table is empty or borrowed; advice worked out from it would replace the player's own.
+            if (!snap.IsGuest) radar = StatsAnalytics.ComputeTopRadar(user, dm, 15);
             return snap;
         }
 
@@ -296,7 +318,7 @@ namespace AmeStats
         }
 
         internal void CommitTrackAndPersist(DateTime utcNow, TrackSummary summary, List<RecordedNoteEvent> notes,
-            TrackTimingAnalysis analysis, List<RadarRecommendation> freshRadar)
+            TrackTimingAnalysis analysis, List<RadarRecommendation> freshRadar, PlayOwner owner)
         {
             lock (_ioGate)
             {
@@ -311,7 +333,7 @@ namespace AmeStats
                 {
                     string playFile = Path.Combine(_playsDir,
                         $"{fileStamp}_{summary.MusicId}_{summary.Difficulty}.json");
-                    string playJson = SerializePlayLog(isoUtc, summary, notes, analysis);
+                    string playJson = SerializePlayLog(isoUtc, summary, notes, analysis, owner);
                     AtomicFile.WriteText(playFile, playJson);
                     PruneOldPlayLogs();
 
@@ -328,7 +350,8 @@ namespace AmeStats
 
         internal void PersistSnapshotAndRadar(CapturedPlayerSnapshot snapshot, List<RadarRecommendation> freshRadar)
         {
-            if (snapshot == null) return;
+            // A guest must not take the place of the player who logged in last.
+            if (snapshot == null || snapshot.IsGuest) return;
             lock (_ioGate)
             {
                 Directory.CreateDirectory(_playlogDir);
@@ -428,7 +451,7 @@ namespace AmeStats
             catch { }
         }
 
-        private string SerializePlayLog(string isoUtc, TrackSummary s, List<RecordedNoteEvent> notes, TrackTimingAnalysis a)
+        private string SerializePlayLog(string isoUtc, TrackSummary s, List<RecordedNoteEvent> notes, TrackTimingAnalysis a, PlayOwner owner)
         {
             var jw = new JsonWriter(32768);
             jw.BeginObject();
@@ -446,6 +469,14 @@ namespace AmeStats
             jw.Prop("maxCombo", s.MaxCombo);
             jw.Prop("isAutoPlay", s.IsAutoPlay);
             jw.Prop("isOffline", s.IsOffline);
+            // Which account and server this result belongs to. Without them a local
+            // best cannot be compared with, or reconciled against, any cloud profile.
+            if (owner != null)
+            {
+                jw.Prop("userId", owner.UserId);
+                jw.Prop("isGuest", owner.IsGuest);
+                jw.Prop("serverHost", owner.ServerHost ?? "");
+            }
 
             jw.BeginKeyObject("counts");
             jw.Prop("fast", s.FastCount);

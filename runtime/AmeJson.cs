@@ -44,6 +44,12 @@ namespace AmeRuntime
             else _items.Add(new KeyValuePair<string, object>(key, value));
         }
 
+        public void Remove(string key, bool ignoreCase = false)
+        {
+            int i = IndexOf(key, ignoreCase);
+            if (i >= 0) _items.RemoveAt(i);
+        }
+
         /// <summary>Returns the object stored under <paramref name="key"/>, creating it when absent or not an object.</summary>
         public JsonObject GetOrAddObject(string key, bool ignoreCase = false)
         {
@@ -83,6 +89,14 @@ namespace AmeRuntime
             var sb = new StringBuilder();
             WriteNode(sb, node, 0);
             sb.Append('\n');
+            return sb.ToString();
+        }
+
+        /// <summary>The same document on one line, for files that hold one record per line.</summary>
+        public static string WriteLine(object node)
+        {
+            var sb = new StringBuilder();
+            WriteNode(sb, node, -1);
             return sb.ToString();
         }
 
@@ -168,8 +182,10 @@ namespace AmeRuntime
             return new FormatException((path.Length > 0 ? path : "document") + ": expected " + expected + ", found " + what);
         }
 
+        // A negative depth writes everything on one line.
         private static void WriteNode(StringBuilder sb, object node, int depth)
         {
+            bool line = depth < 0;
             switch (node)
             {
                 case null: sb.Append("null"); return;
@@ -183,14 +199,15 @@ namespace AmeRuntime
                     bool first = true;
                     foreach (var kv in o.Items)
                     {
-                        sb.Append(first ? "\n" : ",\n");
+                        if (!first) sb.Append(',');
                         first = false;
-                        sb.Append(' ', (depth + 1) * 2);
+                        if (!line) sb.Append('\n').Append(' ', (depth + 1) * 2);
                         WriteString(sb, kv.Key);
-                        sb.Append(": ");
-                        WriteNode(sb, kv.Value, depth + 1);
+                        sb.Append(line ? ":" : ": ");
+                        WriteNode(sb, kv.Value, line ? depth : depth + 1);
                     }
-                    sb.Append('\n').Append(' ', depth * 2).Append('}');
+                    if (!line) sb.Append('\n').Append(' ', depth * 2);
+                    sb.Append('}');
                     return;
                 }
                 case List<object> a:
@@ -199,11 +216,12 @@ namespace AmeRuntime
                     sb.Append('[');
                     for (int i = 0; i < a.Count; i++)
                     {
-                        sb.Append(i == 0 ? "\n" : ",\n");
-                        sb.Append(' ', (depth + 1) * 2);
-                        WriteNode(sb, a[i], depth + 1);
+                        if (i != 0) sb.Append(',');
+                        if (!line) sb.Append('\n').Append(' ', (depth + 1) * 2);
+                        WriteNode(sb, a[i], line ? depth : depth + 1);
                     }
-                    sb.Append('\n').Append(' ', depth * 2).Append(']');
+                    if (!line) sb.Append('\n').Append(' ', depth * 2);
+                    sb.Append(']');
                     return;
                 }
                 default:

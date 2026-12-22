@@ -100,6 +100,13 @@ namespace AmeLauncher
                 ?? topo.Monitors.FirstOrDefault(m=>m.Primary) ?? topo.Monitors.FirstOrDefault();
         }
 
+        /// <summary>The screen "automatic" stands for: a portrait one, else a second one, else the only one.</summary>
+        internal static MonitorInfoDto Best(TopologySnapshotDto topo) =>
+            topo?.Monitors.FirstOrDefault(m=>m.IsPortrait) ?? topo?.Monitors.FirstOrDefault(m=>!m.Primary) ?? topo?.Monitors.FirstOrDefault();
+
+        /// <summary>How a launch now would put the picture on screen: native, waitable, vblank, scanline or singularity.</summary>
+        internal static string Plan(AmeDisplay d,TopologySnapshotDto topo) => SessionPacer(d,Pick(d,topo));
+
         // Resolve the user's choice before substituting a fallback monitor.
         // A stale screen name must never rotate another panel at the same index.
         private static string SessionPacer(AmeDisplay d,MonitorInfoDto monitor)

@@ -48,6 +48,8 @@ namespace AmeRuntime.Patches
                 Opening.Clear();
                 Remainder.Clear();
                 NoteMotion.Begin();
+                MusicClock.Begin();
+                AnswerSound.Begin();
                 _tracking = true;
                 MemoryMaintenance.Ready();
                 FrameEvents.Song(1);
@@ -169,6 +171,8 @@ namespace AmeRuntime.Patches
                 int gcPlaying = _gcActiveStart >= 0 && _gcActiveEnd >= _gcActiveStart ? _gcActiveEnd - _gcActiveStart : -1;
                 int gcExit = _gcRelease < 0 ? -1 : gcFinish - _gcRelease;
                 NoteMotion.End();
+                MusicClock.End();
+                AnswerSound.End();
                 bool native = ExoskeletonLink.TrySample(out var sampled) && _hadBase;
                 var _base = _begin.Video;
                 var end = sampled.Video;

@@ -36,62 +36,48 @@
     <!-- Main Viewport -->
     <div class="ngo-window-body sl-viewport">
 
-      <!-- First-Time Setup -->
+      <!-- First start -->
       <section id="setupwin" class="page setup-page" hidden>
         <div class="ngo-box sl-card setup-card">
           <div class="setup-head">
             <img src="kit/img/exe.png" alt="">
-            <h2>连接游戏卡带目录</h2>
+            <h2 id="setupTitle">选择游戏文件夹</h2>
             <span class="sl-sig-sm">by toto</span>
           </div>
 
           <div id="pickzone" class="drop-hero">
             <img src="kit/img/folder.png" alt="">
-            <div class="drop-title">把 SDEZ 游戏文件夹（含 Package 或 Sinmai.exe）拖到这里</div>
-            <div class="drop-sub">只读挂载，不会改动原游戏文件</div>
+            <div class="drop-title">把游戏文件夹拖到这里</div>
+            <div class="drop-sub">放着 Package 或 Sinmai.exe 的那个。里面的文件只读，不会改动。</div>
             <div class="btn-row">
-              <button id="btnPickDir" class="ngo-btn primary">选择游戏文件夹…</button>
-              <button id="btnPickZip" class="ngo-btn">导入自制谱压缩包…</button>
+              <button id="btnPickDir" class="ngo-btn primary">选择文件夹…</button>
+              <button id="btnRetryRoot" class="ngo-btn" hidden>再试上次的</button>
             </div>
-            <button id="btnSkipPick" class="ngo-btn text" data-skip="guide" hidden>跳过引导，直接使用现有卡带</button>
+            <div id="lostRoot" class="drop-sub" hidden></div>
           </div>
 
           <div id="plan" hidden>
-            <div class="mono-path" id="planPath"></div>
-            <div class="field-row" style="margin:8px 0">
-              <span class="lbl">手台识别</span>
-              <select id="setupCtlKind" class="ngo-select">
-                <option value="auto">自动探测（推荐 · Maimoller / ADX / IO4）</option>
-                <option value="maimoller">Maimoller（卖萌乐）</option>
-                <option value="adx">ADX（YuanCon）</option>
-                <option value="keep">仅键盘 / 触屏</option>
-              </select>
-            </div>
-            <ul class="steps" id="steps"></ul>
+            <dl class="kv-list" id="planFacts"></dl>
             <div class="btn-row end">
               <button id="btnOther" class="ngo-btn">换一个</button>
-              <button id="btnSkipPlan" class="ngo-btn" data-skip="guide">跳过引导</button>
-              <button id="btnInstall" class="ngo-btn primary lg">挂载卡带</button>
+              <button id="btnInstall" class="ngo-btn primary lg">就用它</button>
             </div>
           </div>
 
           <div id="acct" hidden>
-            <div class="setup-done">✓ 卡带已就绪</div>
-            <div class="muted" id="acctServer"></div>
             <div class="form-grid">
+              <label for="inServer">服务器</label>
+              <input id="inServer" class="ngo-input wide" spellcheck="false">
               <label for="inKey">Keychip</label>
-              <input id="inKey" class="ngo-input" style="grid-column: span 2" spellcheck="false" placeholder="服务器狗号">
-
-              <label for="inCard">主卡号</label>
-              <input id="inCard" class="ngo-input" spellcheck="false" placeholder="20 位数字">
+              <input id="inKey" class="ngo-input secret wide" spellcheck="false" placeholder="服务器给你的那串，联网要用">
+              <label for="inCard">卡号</label>
+              <input id="inCard" class="ngo-input mono secret" spellcheck="false" inputmode="numeric" maxlength="24" placeholder="20 位数字">
               <button id="btnRand" class="ngo-btn">随机</button>
+              <button id="btnUseOld" class="ngo-btn text" hidden>用这个文件夹里原来的设置</button>
             </div>
-            <div class="btn-row" style="margin-top:8px">
-              <button id="btnOldCard" class="ngo-btn text" hidden></button>
-            </div>
-            <div class="btn-row end" style="margin-top:14px">
-              <button id="btnSkipAcct" class="ngo-btn">稍后填写</button>
-              <button id="btnFinish" class="ngo-btn primary lg">进入启动台</button>
+            <div class="btn-row end">
+              <button id="btnSkipAcct" class="ngo-btn">以后再填</button>
+              <button id="btnFinish" class="ngo-btn primary lg">完成</button>
             </div>
           </div>
         </div>
@@ -105,18 +91,19 @@
             <div class="byline">by toto</div>
           </div>
 
-          <button id="playerBanner" class="player-banner" hidden title="点击查看你的 B50 星座与全曲库战绩星图">
+          <button id="playerBanner" class="player-banner" hidden title="在谱库里看这些歌">
             <span class="pb-name" id="pbName">—</span>
             <span class="rating-badge" id="pbRating">0</span>
             <span class="pb-stat" id="pbStat">—</span>
             <span class="pb-go">B50 星图 →</span>
           </button>
+          <button id="scoreHint" class="score-hint" hidden></button>
 
           <div class="launch-dock">
             <div class="channel-row">
               <select id="profileSel" class="ngo-select channel-select" aria-label="渠道选择"></select>
               <button id="btnHealNet" class="ngo-btn" hidden>重新探网</button>
-              <button id="btnKillStale" class="ngo-btn danger" hidden>清理残留进程</button>
+              <button id="btnKillStale" class="ngo-btn danger" hidden>结束残留进程</button>
             </div>
 
             <div id="startrow">
@@ -146,7 +133,7 @@
 
           <div class="sanctuary-foot">
             <span id="heroMeta">—</span>
-            <span>拖入曲包、自制谱、.amemod 插件或游戏目录会自动识别</span>
+            <span>自制谱、插件包、成绩 CSV 或游戏文件夹，直接拖进来就行</span>
           </div>
         </div>
       </section>
@@ -154,8 +141,9 @@
       <!-- Surface 2: Song Cabinet (library / star view) & Online -->
       <section id="pane-charts" class="page charts-page" hidden>
         <div class="ch-bar">
-          <div class="ngo-seg" role="radiogroup">
+          <div class="ngo-seg" role="radiogroup" aria-label="谱库">
             <button id="tabLibrary" aria-checked="true">本地曲库</button>
+            <button id="tabScores" aria-checked="false">成绩</button>
             <button id="tabOnline" aria-checked="false">在线找歌</button>
           </div>
 
@@ -173,11 +161,18 @@
             <div class="menu-wrap">
               <button id="btnImportMenu" class="ngo-btn primary" aria-haspopup="true" aria-expanded="false">＋ 导入</button>
               <div id="importMenu" class="pop-menu" hidden>
-                <button id="btnImportArchive">压缩包…<small>.zip / .7z 自制谱或曲包</small></button>
-                <button id="btnAddChart">文件夹…<small>含 maidata.txt 的谱面目录</small></button>
-                <button id="btnTogglePacks">管理曲包<small>开关或删除已装曲包 · <span id="packCountBadge">0</span> 个</small></button>
+                <button id="btnImportArchive">文件…<small>.zip 压缩包、maidata.txt 或 Music.xml</small></button>
+                <button id="btnAddChart">文件夹…<small>放着 maidata.txt 或 Music.xml 的</small></button>
+                <button id="btnTogglePacks">曲包<small>开关我的谱库，看装了哪些包</small></button>
               </div>
             </div>
+          </div>
+
+          <div id="scoreTools" class="ch-tools" hidden>
+            <span class="muted grow">导出一次有三张表：水鱼、落雪、MuNET</span>
+            <button id="btnScoreFolder" class="ngo-btn">打开文件夹</button>
+            <button id="btnScoreImport" class="ngo-btn">导入 CSV…</button>
+            <button id="btnScoreExport" class="ngo-btn primary">导出 CSV</button>
           </div>
 
           <div id="onlineTools" class="ch-tools" hidden>
@@ -205,7 +200,7 @@
                 <button class="gmode" data-gmode="ring" aria-checked="true">流派环</button>
                 <button class="gmode" data-gmode="bpm" aria-checked="false">定数×BPM</button>
                 <button class="gmode" data-gmode="notes" aria-checked="false">定数×物量</button>
-                <button class="gmode" data-gmode="era" aria-checked="false">年代</button>
+                <button class="gmode" data-gmode="era" aria-checked="false">版本</button>
               </div>
               <div class="galaxy-legend" id="galaxyLegend"></div>
               <div id="galaxyTip" class="galaxy-tip" hidden></div>
@@ -213,6 +208,22 @@
           </div>
 
           <aside id="songInspector" class="cab-insp"></aside>
+        </div>
+
+        <div id="scoresPane" class="desk" hidden>
+          <aside class="desk-side">
+            <div class="desk-who">
+              <b id="deskCard"></b>
+              <span class="rating-badge" id="deskRating" hidden></span>
+            </div>
+            <div class="muted" id="deskRatingNote"></div>
+            <dl class="kv-list desk-facts" id="deskFacts"></dl>
+            <div class="sec-label">怎么存</div>
+            <label class="toggle-row"><input id="scAutoSave" type="checkbox" class="ngo-switch"><span>每打完一首就上传<small class="muted">关掉后照旧在退出结算时一起上传。</small></span></label>
+            <label class="toggle-row"><input id="scCarryOver" type="checkbox" class="ngo-switch"><span>登录时补传<small class="muted">在这台电脑上离线或别的渠道打出的好成绩，登录后传给当前服务器。</small></span></label>
+            <label class="toggle-row"><input id="scOffline" type="checkbox" class="ngo-switch"><span>离线也显示我的成绩<small class="muted">离线渠道里直接带着这张卡的成绩和 Rating 玩。</small></span></label>
+          </aside>
+          <div class="desk-main" id="deskMain"></div>
         </div>
 
         <div id="onlinePane" class="online" hidden>
@@ -238,7 +249,7 @@
         <div class="subhead">
           <div class="ngo-seg" role="radiogroup">
             <button id="tabTest" aria-checked="true">实时测试</button>
-            <button id="tabCalib" aria-checked="false">校准与侧键</button>
+            <button id="tabCalib" aria-checked="false">校准与设置</button>
           </div>
           <span class="muted" id="cNote"></span>
         </div>
@@ -259,73 +270,53 @@
             </div>
 
             <div class="sec-label">实时触发</div>
-            <div class="live-readout" id="ringMid">轻触屏幕或按下按键开始测试</div>
+            <div class="live-readout" id="ringMid">按一下手台的按键或触屏试试</div>
             <div class="btn-row">
               <button id="btnClearTest" class="ngo-btn">清空记录</button>
-              <button id="btnTestSound" class="ngo-btn primary" aria-pressed="true" title="按下按键或轻触屏幕时播放清脆反馈音">🔊 反馈音</button>
+              <button id="btnTestSound" class="ngo-btn primary" aria-pressed="true">按下时出声</button>
             </div>
           </div>
         </div>
 
         <div id="ctlCalib" class="two-col" hidden>
           <div class="ngo-box sl-card stack">
-            <div class="sec-label">手台与驱动</div>
-            <div class="field-row">
-              <span class="lbl">型号</span>
-              <select id="cKind" class="ngo-select">
-                <option value="maimoller">Maimoller（卖萌乐）</option>
-                <option value="adx">ADX（YuanCon）</option>
-                <option value="keep">通用 HID / 键盘</option>
-              </select>
-            </div>
-            <div class="field-row" id="cToolRow">
-              <span class="lbl">驱动</span>
-              <button id="cTool" class="ngo-btn primary"></button>
-              <span class="ngo-tag" id="cToolBadge" hidden></span>
-              <span class="ngo-tag ok" id="cToolRunBadge" hidden>运行中</span>
-              <button id="cToolClose" class="ngo-btn danger" hidden>关闭</button>
-              <button id="cToolDir" class="ngo-btn" hidden>目录</button>
-              <button id="cToolPick" class="ngo-btn text" style="margin-left:auto">选 .exe</button>
-            </div>
-            <div class="mini-drop" id="cDriverDrop" role="button">
-              <span id="cDriverDropText">拖入驱动压缩包（.zip）自动归档更新</span>
-            </div>
-
-            <div class="sec-label">触屏灵敏度</div>
-            <div class="field-row">
-              <span class="lbl">整体</span>
-              <select id="cSens" class="ngo-select"></select>
-            </div>
-            <div class="zonesens" id="aZones"></div>
-
             <div class="sec-label">判定微调（帧）</div>
             <div class="field-row">
               <span class="lbl">A 判</span>
               <input id="aJudgeA" class="ngo-input num" type="number" step="0.05" min="-10" max="10">
-              <span class="lbl" style="width:auto;margin-left:12px">B 判</span>
+              <span class="lbl tight">B 判</span>
               <input id="aJudgeB" class="ngo-input num" type="number" step="0.05" min="-10" max="10">
             </div>
+
+            <div class="sec-label">侧面键</div>
+            <div class="fngrid" id="aFn"></div>
+
+            <div class="sec-label">灯光</div>
+            <label class="toggle-row"><input id="aLedOn" type="checkbox" class="ngo-switch"><span>手台灯跟着游戏亮</span></label>
           </div>
 
           <div class="ngo-box sl-card stack">
-            <div class="sec-label">侧面四键（Select / FN1–FN3）</div>
-            <div class="fngrid" id="aFn"></div>
+            <div class="sec-label">厂商的调参程序</div>
+            <div class="field-row" id="cToolRow">
+              <span class="muted grow" id="cToolName"></span>
+              <span class="ngo-tag ok" id="cToolRunBadge" hidden>运行中</span>
+              <button id="cTool" class="ngo-btn primary" hidden>打开</button>
+              <button id="cToolClose" class="ngo-btn danger" hidden>关闭</button>
+              <button id="cToolDir" class="ngo-btn" hidden>目录</button>
+              <button id="cToolPick" class="ngo-btn">选 .exe</button>
+            </div>
+            <div class="mini-drop" id="cDriverDrop" role="button">把驱动的 .zip 拖到这里，解压后换掉旧的</div>
 
-            <div class="sec-label">灯光、电源与音频</div>
-            <label class="toggle-row">
-              <input id="aLedOn" type="checkbox" class="ngo-switch">
-              <span>手台灯光同步</span>
-            </label>
+            <div class="sec-label">USB 与声音</div>
             <div class="field-row">
-              <span class="muted" id="aUsb" style="flex:1">USB 省电检测中…</span>
-              <button id="aUsbFix" class="ngo-btn primary" hidden>一键关闭省电</button>
+              <span class="muted grow" id="aUsb"></span>
+              <button id="aUsbFix" class="ngo-btn primary" hidden>关掉省电</button>
               <button id="aUsbBtn" class="ngo-btn">电源选项</button>
             </div>
             <div class="field-row">
-              <span class="muted" id="aAudioDev" style="flex:1">音频检测中…</span>
+              <span class="muted grow" id="aAudioDev"></span>
               <button id="aSoundBtn" class="ngo-btn">声音设置</button>
             </div>
-            <div class="muted" id="aExoAudioText"></div>
           </div>
         </div>
       </section>
@@ -335,77 +326,78 @@
         <div class="settings-grid">
 
           <div class="ngo-box sl-card stack">
-            <div class="sec-label">显示</div>
+            <div class="sec-label">画面与声音</div>
             <div class="field-row">
-              <span class="lbl">目标屏幕</span>
+              <span class="lbl">屏幕</span>
               <select id="sMon" class="ngo-select"></select>
-              <button id="sFlashMon" class="ngo-btn" title="在选中的屏幕上闪一下编号">认屏</button>
+              <button id="sFlashMon" class="ngo-btn" title="在这块屏幕上显示它的编号">认屏</button>
             </div>
             <div class="field-row">
-              <span class="lbl">呈现模式</span>
-              <select id="sWin" class="ngo-select">
-                <option value="fill">铺满屏幕（推荐）</option>
-                <option value="window">常规窗口</option>
-                <option value="keep">游戏原生</option>
-              </select>
-              <button id="sResetDisp" class="ngo-btn" title="按当前接的屏幕自动选最佳配置">重置</button>
+              <span class="lbl">呈现方式</span>
+              <select id="sWin" class="ngo-select"></select>
+              <button id="sResetDisp" class="ngo-btn" title="重新认屏幕，用推荐的设置">重置</button>
             </div>
-            <label class="toggle-row"><input id="sSingle" type="checkbox" class="ngo-switch"><span>单人模式（隐藏 2P）</span></label>
-            <label class="toggle-row"><input id="sBoost" type="checkbox" class="ngo-switch"><span>游戏时高性能调度</span></label>
-            <label class="toggle-row"><input id="smSyncPortal" type="checkbox" class="ngo-switch"><span>竖屏提前提交<small class="muted">59/60 Hz 前台运行时提前提交。关闭可恢复原有节奏，下次启动生效。</small></span></label>
-            <label class="toggle-row"><input id="sExo" type="checkbox" class="ngo-switch"><span>AME-ZERO 内核<small class="muted" id="sExoNote"></small></span></label>
+            <div class="muted" id="sWinNote"></div>
+            <label class="toggle-row"><input id="smSyncPortal" type="checkbox" class="ngo-switch"><span>画面提前一步提交<small class="muted" id="sEarlyNote"></small></span></label>
+            <label class="toggle-row"><input id="sSingle" type="checkbox" class="ngo-switch"><span>单人画面（不显示 2P 那一半）</span></label>
+            <label class="toggle-row"><input id="sExclusive" type="checkbox" class="ngo-switch"><span>独占声音<small class="muted" id="sSoundNote"></small></span></label>
+            <label class="toggle-row"><input id="sBoost" type="checkbox" class="ngo-switch"><span>游戏优先用 CPU<small class="muted">提高进程优先级，分大小核的处理器只用大核。</small></span></label>
           </div>
 
           <div class="ngo-box sl-card stack">
             <div class="sec-label">游玩</div>
-            <label class="toggle-row"><input id="smUnlockAll" type="checkbox" class="ngo-switch"><span>全曲与收藏品解锁</span></label>
-            <label class="toggle-row"><input id="smInifTicket" type="checkbox" class="ngo-switch"><span>无限功能票</span></label>
-            <label class="toggle-row"><input id="smScoreSave" type="checkbox" class="ngo-switch"><span>每曲保存成绩和档案<small class="muted">仅限联网登录。退出前仍需正常结算，游客不上传。</small></span></label>
+            <label class="toggle-row"><input id="smUnlockAll" type="checkbox" class="ngo-switch"><span>解锁全部歌曲和收藏品</span></label>
+            <label class="toggle-row"><input id="smInifTicket" type="checkbox" class="ngo-switch"><span>功能票不限量</span></label>
             <label class="toggle-row"><input id="smInfFreedom" type="checkbox" class="ngo-switch"><span>Freedom 模式不限时</span></label>
-            <label class="toggle-row"><input id="smShowDecimal" type="checkbox" class="ngo-switch"><span>选歌显示小数定数</span></label>
-            <label class="toggle-row"><input id="smTimingDisplay" type="checkbox" class="ngo-switch"><span>判定偏差条与结算分布</span></label>
-            <label class="toggle-row"><input id="smCenterReticle" type="checkbox" class="ngo-switch"><span>屏幕中心准心与 FAST/LATE</span></label>
+            <label class="toggle-row"><input id="smShowDecimal" type="checkbox" class="ngo-switch"><span>选歌时显示小数定数</span></label>
             <label class="toggle-row"><input id="smStatusHudStart" type="checkbox" class="ngo-switch"><span>左上角状态栏</span></label>
-            <label class="toggle-row"><input id="smDisableMask" type="checkbox" class="ngo-switch"><span>隐藏圆形外框遮罩</span></label>
+            <label class="toggle-row" data-hud><input id="smTimingDisplay" type="checkbox" class="ngo-switch"><span>判定偏差条和结算分布</span></label>
+            <label class="toggle-row" data-hud><input id="smCenterReticle" type="checkbox" class="ngo-switch"><span>屏幕中心准心和 FAST / LATE</span></label>
+            <label class="toggle-row" data-hud><input id="smDisableMask" type="checkbox" class="ngo-switch"><span>去掉圆形外框遮罩</span></label>
+            <div class="muted" id="hudOffNote" hidden>上面三项由插件 AmeHud 画，要先在插件里启用它。</div>
             <div class="field-row">
               <span class="lbl">触摸偏移</span>
               <input id="smTouchOffsetMs" class="ngo-input num" type="number" step="1" min="-200" max="200">
               <span class="muted">ms</span>
             </div>
-            <div class="muted note">跳过警告、不闭店、秒重开、自动存分一直开着，不用设置。</div>
+            <div class="muted note" id="alwaysNote"></div>
           </div>
 
           <div class="ngo-box sl-card stack">
-            <div class="sec-label">账号与渠道</div>
-            <div class="field-row"><span class="lbl">服务器</span><input id="sServerIn" class="ngo-input" spellcheck="false" placeholder="例如 play.mumur.net"></div>
-            <div class="field-row"><span class="lbl">Keychip</span><input id="sKey" class="ngo-input" spellcheck="false" placeholder="留空不改"></div>
-            <div class="field-row"><span class="lbl">主卡号</span><input id="sCard" class="ngo-input mono" spellcheck="false" placeholder="20 位数字" maxlength="20"><button id="sRand" class="ngo-btn">随机</button></div>
+            <div class="sec-label">渠道<small class="muted" id="sChannel"></small></div>
+            <div class="field-row"><span class="lbl">服务器</span><input id="sServerIn" class="ngo-input" spellcheck="false"></div>
+            <div class="field-row"><span class="lbl">刷卡服务器</span><input id="sAimeDb" class="ngo-input" spellcheck="false"></div>
+            <div class="field-row"><span class="lbl">Keychip</span><input id="sKey" class="ngo-input secret" spellcheck="false" placeholder="还没填"></div>
             <div class="field-row end">
-              <span class="muted grow" id="sServer"></span>
-              <button id="sSaveAcc" class="ngo-btn primary">保存账号</button>
+              <span class="muted grow" id="sAccNote"></span>
+              <button id="sSaveAcc" class="ngo-btn primary">保存</button>
             </div>
-            <div class="sec-label">新增渠道</div>
-            <small class="muted">切换渠道只更换连接。不同服务器各自保存成绩，离线游客不会传分。</small>
+            <div id="channelList" class="compact-list"></div>
+            <div class="sec-label">加一个渠道</div>
             <div class="field-row">
               <input id="pName" class="ngo-input w-name" spellcheck="false" placeholder="名称">
-              <input id="pServer" class="ngo-input" spellcheck="false" placeholder="服务器地址（留空为离线）">
+              <input id="pServer" class="ngo-input" spellcheck="false" placeholder="服务器地址">
+            </div>
+            <div class="field-row">
+              <input id="pAimeDb" class="ngo-input" spellcheck="false" placeholder="刷卡服务器（选填）">
+              <input id="pKey" class="ngo-input secret" spellcheck="false" placeholder="Keychip（选填）">
               <button id="pAdd" class="ngo-btn">添加</button>
             </div>
           </div>
 
           <div class="ngo-box sl-card stack">
-            <div class="sec-label">Aime 卡包<small class="muted">游戏内 F6 / 启动台刷卡</small></div>
+            <div class="sec-label">Aime 卡包<small class="muted">登录界面按 F6 或回车就刷</small></div>
             <div id="aimeWalletList" class="wallet-list"></div>
             <div class="field-row">
               <input id="aimeNewName" class="ngo-input w-name" spellcheck="false" placeholder="卡名">
-              <input id="aimeNewCode" class="ngo-input mono" spellcheck="false" placeholder="20 位卡号" maxlength="20">
+              <input id="aimeNewCode" class="ngo-input mono" spellcheck="false" inputmode="numeric" placeholder="20 位卡号" maxlength="24">
               <button id="btnAimeRand" class="ngo-btn">随机</button>
               <button id="btnAimeAdd" class="ngo-btn primary">加卡</button>
             </div>
           </div>
 
           <div class="ngo-box sl-card stack">
-            <div class="sec-label">插件<small class="muted">dist/mods</small></div>
+            <div class="sec-label">插件</div>
             <div id="pluginlist" class="compact-list"></div>
             <div class="btn-row">
               <button id="btnAddMod" class="ngo-btn">安装 .amemod…</button>
@@ -416,12 +408,12 @@
           <div class="ngo-box sl-card stack">
             <div class="sec-label">工具</div>
             <div class="tool-grid">
-              <button class="ngo-btn" data-sm="switch">切换游戏目录…</button>
-              <button class="ngo-btn" data-sm="update">导入曲包 / ZIP…</button>
-              <button class="ngo-btn" data-act="report">上次游玩报告</button>
-              <button class="ngo-btn" id="btnOpenAgent">接入 AI Agent</button>
               <button class="ngo-btn" id="btnQuickDiag">一键体检</button>
-              <button class="ngo-btn" data-act="logs">打开日志目录</button>
+              <button class="ngo-btn" id="btnReport">上次游玩报告</button>
+              <button class="ngo-btn" id="btnSwitchDir">换游戏文件夹…</button>
+              <button class="ngo-btn" id="btnImportFiles">导入文件…</button>
+              <button class="ngo-btn" id="btnOpenAgent">接入 AI Agent</button>
+              <button class="ngo-btn" id="btnLogs">打开日志文件夹</button>
             </div>
           </div>
 
@@ -437,7 +429,7 @@
       <div class="sl-toast-content">
         <div id="toastText" class="toast-text"></div>
         <div id="toastActs" class="btn-row"></div>
-        <div id="busyBar" class="ngo-progress" hidden><i style="width:0%"></i></div>
+        <div id="busyBar" class="ngo-progress" hidden><i></i></div>
       </div>
       <button id="toastClose" class="ngo-btn sl-toast-x" title="关闭">×</button>
     </div>
@@ -468,8 +460,9 @@
         <div class="ngo-winbtns"><button id="btnClosePacks" class="ngo-winbtn close">×</button></div>
       </div>
       <div class="ngo-window-body stack">
-        <div class="muted">额外曲包可以随时开关；游戏本体只读，不会出现在这里。</div>
+        <div class="muted">能开关的只有我的谱库，里面的歌在曲库里一首首删。游戏文件夹里的包只读，跟着游戏走。</div>
         <div id="packlist" class="compact-list modal-scroll"></div>
+        <div class="btn-row end"><button id="btnOwnFolder" class="ngo-btn">打开我的谱库文件夹</button></div>
       </div>
     </div>
   </div>
@@ -507,9 +500,13 @@
 
   <!-- Full-window Drag Overlay -->
   <div id="dragcover" class="dragcover" hidden>
-    <div>松手自动识别：游戏目录 / 自制谱 / 压缩包 / .amemod</div>
+    <div>松手就好：自制谱、插件包、成绩 CSV、游戏文件夹</div>
   </div>
 </div>
 <script src="bridge.js"></script>
 <script src="app.js"></script>
+<script src="songs.js"></script>
+<script src="scores.js"></script>
+<script src="controller.js"></script>
+<script src="settings.js"></script>
 </body></html>

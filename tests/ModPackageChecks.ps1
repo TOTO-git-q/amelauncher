@@ -1,3 +1,4 @@
+param([string]$Dist=(Join-Path (Split-Path $PSScriptRoot -Parent) 'dist'))
 $ErrorActionPreference='Stop'
 $base=Split-Path $PSScriptRoot -Parent
 $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -16,7 +17,6 @@ function Remove-FixtureTree([string]$Folder) {
 [void][IO.Directory]::CreateDirectory("$root\runtime")
 Push-Location -LiteralPath $root
 try {
-  $dist=Join-Path $base 'dist'
   Copy-Item -LiteralPath "$dist\AmeLauncher.exe" -Destination .
   Copy-Item -LiteralPath "$dist\runtime\Ame.Api.dll" -Destination 'runtime\'
   & $csc /nologo /t:library /out:Probe.dll /r:runtime\Ame.Api.dll "$PSScriptRoot\mods\Probe.cs.txt"

@@ -17,12 +17,12 @@ namespace AmeRuntime.ModHost
                 string mode=config.Gameplay.PhotoMode;
                 if(!string.IsNullOrEmpty(mode))
                     return string.Equals(mode,"account",StringComparison.OrdinalIgnoreCase);
+                if (Off("ngo-style")) return true;
                 foreach (var key in new[]{"ngo-style","NgoStyle"})
                     if(config.Mods.TryGetValue(key,out var settings) && settings!=null &&
                        settings.TryGetValue("GamePhoto",out var value))
                         return value=="1" || string.Equals(value,"true",StringComparison.OrdinalIgnoreCase);
-                return string.IsNullOrEmpty(Boot.ModsDir) ||
-                    !File.Exists(Path.Combine(Boot.ModsDir,"ngo-style","plugin.json"));
+                return false;
             }
         }
 
@@ -33,7 +33,7 @@ namespace AmeRuntime.ModHost
                 string mode=AmeRuntimeConfig.Current.Gameplay.CategoryInput;
                 if (!string.IsNullOrEmpty(mode))
                     return string.Equals(mode,"extended",StringComparison.OrdinalIgnoreCase);
-                if(string.IsNullOrEmpty(Boot.AssetsDir))return false;
+                if(string.IsNullOrEmpty(Boot.AssetsDir) || Off("partner-live2d"))return false;
                 try
                 {
                     var path=Ame.Packages.PackagePaths.Under(Boot.AssetsDir,@"LocalAssets\PartnerLive2D\settings.ini");
@@ -48,6 +48,14 @@ namespace AmeRuntime.ModHost
                 catch(Exception e) { AmeLog.Warn("[Selection] legacy preferences unavailable",e); }
                 return false;
             }
+        }
+
+        // A mod that is switched off or not installed has no say in how the game runs.
+        private static bool Off(string id)
+        {
+            if (string.IsNullOrEmpty(Boot.ModsDir) || !File.Exists(Path.Combine(Boot.ModsDir,id,"plugin.json"))) return true;
+            return AmeRuntimeConfig.Current.Mods.TryGetValue(id,out var settings) && settings!=null &&
+                settings.TryGetValue("enable",out var on) && on!="1" && !string.Equals(on,"true",StringComparison.OrdinalIgnoreCase);
         }
 
         internal static bool Handles(MethodBase target,string component)

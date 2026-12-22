@@ -66,6 +66,15 @@ namespace AmeRuntime.Patches
             Send(6,(uint)UnityEngine.Time.frameCount,unchecked((uint)chart),unchecked((uint)draw),mode);
         }
 
+        // Mode 4 of the score-clock record: where the music voice actually is,
+        // sampled in the same timer update. Pair with mode 0-3 by Unity frame.
+        internal static void MusicClock(long playedUs, long syncedUs)
+        {
+            if (Send==null || playedUs<0 || playedUs>int.MaxValue) return;
+            uint synced=syncedUs<0 || syncedUs>int.MaxValue ? uint.MaxValue : (uint)syncedUs;
+            Send(6,(uint)UnityEngine.Time.frameCount,(uint)playedUs,synced,4);
+        }
+
         internal static void Tick(int phase)
         {
             if (Send == null) return;

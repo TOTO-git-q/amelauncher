@@ -176,11 +176,15 @@ namespace AmeStats
                 _host?.Log("Result snapshot capture warning: " + e.Message);
             }
 
+            PlayOwner owner = null;
+            try { owner = PlayOwner.Capture(playerSnap); }
+            catch (Exception e) { _host?.Log("Result owner capture warning: " + e.Message); }
+
             var store = _store;
             EnqueueWrite(() =>
             {
                 var analysis = StatsAnalytics.AnalyzeTrack(capturedNotes);
-                store.CommitTrackAndPersist(nowUtc, summary, capturedNotes, analysis, radar);
+                store.CommitTrackAndPersist(nowUtc, summary, capturedNotes, analysis, radar, owner);
                 if (playerSnap != null)
                     store.PersistSnapshotAndRadar(playerSnap, null);
             });

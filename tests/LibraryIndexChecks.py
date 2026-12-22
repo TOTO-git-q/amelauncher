@@ -95,7 +95,7 @@ def main():
         assert restored["levels"][0]["progress"]["starts"]==1
         song(library,8056)
         assert run('status')['distinct']==count+3
-        cache=root/'cache/catalog-v2.bin'
+        cache=root/'cache/catalog-v3.bin'
         put(cache,b"\x04broken")
         rebuilt=run("status")
         assert rebuilt["hits"]==0 and rebuilt["songs"]==count+4 and rebuilt["unavailable"]

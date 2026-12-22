@@ -5,14 +5,14 @@ using System.Windows.Forms;
 namespace AmeLauncher
 {
     /// <summary>
-    /// Click-through, non-activating Windose 20 monitor identification overlay (1.8 s).
+    /// Click-through, non-activating label on one screen for 1.8 s, so the player sees which one it is.
     /// </summary>
     internal sealed class MonitorFlash : Form
     {
         private static MonitorFlash _active;
         private readonly Timer _timer;
 
-        private MonitorFlash(MonitorInfoDto display)
+        private MonitorFlash(MonitorInfoDto display, string note)
         {
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -31,9 +31,6 @@ namespace AmeLauncher
             string title = $"屏幕 {display.Index}  ·  {display.Width}×{display.Height}" +
                 (display.Hz > 0 ? $"  ·  {display.Hz}Hz" : "") +
                 (display.Primary ? "  （主屏）" : "");
-            string orient = display.Height > display.Width
-                ? "竖屏 · Project Singularity 硬件直扫"
-                : "横屏 · DirectFlip 低延迟呈现";
 
             Paint += (_, e) =>
             {
@@ -42,7 +39,6 @@ namespace AmeLauncher
                 using (var headFont = new Font("Microsoft YaHei UI", 24f, FontStyle.Bold, GraphicsUnit.Pixel))
                 using (var subFont = new Font("Microsoft YaHei UI", 16f, FontStyle.Regular, GraphicsUnit.Pixel))
                 using (var brush = new SolidBrush(ColorTranslator.FromHtml("#4d23cf")))
-                using (var subBrush = new SolidBrush(ColorTranslator.FromHtml("#6f5aa8")))
                 using (var sf = new StringFormat
                 {
                     Alignment = StringAlignment.Center,
@@ -51,9 +47,8 @@ namespace AmeLauncher
                     Trimming = StringTrimming.EllipsisCharacter
                 })
                 {
-                    e.Graphics.DrawString(title, headFont, brush, new RectangleF(12, 24, ClientSize.Width - 24, 42), sf);
-                    e.Graphics.DrawString("舞萌将显示在这块屏幕上", subFont, brush, new RectangleF(12, 70, ClientSize.Width - 24, 30), sf);
-                    e.Graphics.DrawString(orient, subFont, subBrush, new RectangleF(12, 102, ClientSize.Width - 24, 28), sf);
+                    e.Graphics.DrawString(title, headFont, brush, new RectangleF(12, 36, ClientSize.Width - 24, 42), sf);
+                    e.Graphics.DrawString(note, subFont, brush, new RectangleF(12, 82, ClientSize.Width - 24, 30), sf);
                 }
             };
 
@@ -79,13 +74,13 @@ namespace AmeLauncher
             }
         }
 
-        internal static void ShowOn(MonitorInfoDto display)
+        internal static void ShowOn(MonitorInfoDto display, string note)
         {
             if (display == null) return;
             try
             {
                 if (_active != null && !_active.IsDisposed) _active.Close();
-                _active = new MonitorFlash(display);
+                _active = new MonitorFlash(display, note);
                 _active.Show();
                 _active._timer.Start();
             }

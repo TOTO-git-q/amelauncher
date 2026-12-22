@@ -1,10 +1,8 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,9 +13,6 @@ namespace AmeLauncher
 {
     internal static class OnlineChartsService
     {
-        private static readonly ConcurrentDictionary<string, int> NoteCountCache =
-            new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-
         internal static async Task<object> FetchListAsync(IDictionary<string, object> arg)
         {
             try
@@ -128,12 +123,12 @@ namespace AmeLauncher
         internal static bool DeleteOwnedSong(MusicLibrary lib, int musicId, out string message)
         {
             message = "";
-            if (lib == null) { message = "谱库尚未就绪"; return false; }
+            if (lib == null) { message = "谱库还没读完，等一下再删。"; return false; }
             var song = lib.Songs.FirstOrDefault(s => s.id == musicId);
-            if (song == null) { message = "未找到该歌曲"; return false; }
+            if (song == null) { message = "这首歌已经不在了。"; return false; }
             if (!song.Owned || string.IsNullOrWhiteSpace(song.Folder))
             {
-                message = "原盘或外部曲包中的歌曲不能直接在此删除";
+                message = "这首歌在游戏目录里，启动器不改那里的文件。";
                 return false;
             }
 
@@ -141,7 +136,7 @@ namespace AmeLauncher
             string folder = Path.GetFullPath(song.Folder);
             if (!folder.StartsWith(packRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             {
-                message = "仅允许删除私有谱库 A950 中的歌曲";
+                message = "这首歌不在我的谱库里，没有删。";
                 return false;
             }
 
@@ -159,7 +154,7 @@ namespace AmeLauncher
                         if (File.Exists(p)) File.Delete(p);
                     }
                 }
-                message = $"已从私有谱库移除「{song.title}」";
+                message = $"已删除「{song.title}」。";
                 return true;
             }
             catch (Exception ex)
@@ -169,76 +164,58 @@ namespace AmeLauncher
             }
         }
 
-        internal static object[] ProjectConstellationSongs(MusicLibrary lib)
+        /// <summary>The library as the pages show it. A number the song files do not have is 0, and the page says so.</summary>
+        internal static object[] ProjectConstellationSongs(MusicLibrary lib) => lib.Songs.Select(t =>
         {
-            if (lib?.Songs == null || lib.Songs.Count == 0) return Array.Empty<object>();
-            var list = new object[lib.Songs.Count];
-            for (int i = 0; i < lib.Songs.Count; i++)
+            var levels = t.levels.Select(d => new
             {
-                var t = lib.Songs[i];
-                double.TryParse(t.bpm, NumberStyles.Float, CultureInfo.InvariantCulture, out double bpmVal);
-                double maxConst = 0;
-                int maxNotes = 0;
-                string topDesigner = "";
-                var lvls = new List<object>(t.levels.Count);
-                foreach (var d in t.levels)
-                {
-                    double.TryParse(d.level, NumberStyles.Float, CultureInfo.InvariantCulture, out double c);
-                    if (c >= maxConst)
-                    {
-                        maxConst = c;
-                        if (!string.IsNullOrWhiteSpace(d.designer)) topDesigner = d.designer;
-                    }
-                    int notes = ReadMa2NoteCount(t.Folder, d.FileName, c);
-                    if (notes > maxNotes) maxNotes = notes;
-                    lvls.Add(new
-                    {
-                        index = d.slot,
-                        constant = c,
-                        text = d.level,
-                        designer = d.designer ?? "",
-                        notes
-                    });
-                }
-
-                bool isBase = !t.custom && string.Equals(t.pack, "A000", StringComparison.OrdinalIgnoreCase);
-                int versionId = ParseVersionHint(t.pack, t.custom, t.id);
-                long mtime = 0;
-                if (t.Owned && !string.IsNullOrEmpty(t.Folder))
-                {
-                    try { mtime = new DirectoryInfo(t.Folder).LastWriteTimeUtc.Ticks / TimeSpan.TicksPerMillisecond; }
-                    catch { }
-                }
-
-                list[i] = new
-                {
-                    musicId = t.id,
-                    title = t.title ?? "",
-                    artist = t.artist ?? "",
-                    designer = topDesigner,
-                    genre = t.genre ?? "",
-                    bpm = bpmVal > 0 ? Math.Round(bpmVal, 1) : 140.0,
-                    maxConst = Math.Round(maxConst, 1),
-                    maxNotes = maxNotes > 0 ? maxNotes : EstimateNotes(maxConst),
-                    dx = t.id >= 10000 && t.id < 100000,
-                    hasMovie = t.MovieId.HasValue && t.MovieId.Value > 0,
-                    longMusic = false,
-                    @base = isBase,
-                    category = t.custom ? "custom" : "official",
-                    categoryLabel = t.Owned ? "私有谱库 (A950)" : (t.custom ? "自制曲包 (" + t.pack + ")" : "扩展包 (" + t.pack + ")"),
-                    pack = t.pack ?? "",
-                    packLabel = t.Owned ? "我的谱库 (A950)" : (t.pack ?? ""),
-                    packPath = t.Owned ? MusicLibrary.Pack : "",
-                    version = t.custom ? "自制" : (t.pack ?? "SDEZ"),
-                    versionId,
-                    mtime,
-                    levels = lvls.ToArray()
-                };
+                index = d.slot,
+                constant = Number(d.level),
+                text = d.level,
+                designer = d.designer ?? "",
+                notes = d.Notes
+            }).ToArray();
+            var top = levels.OrderByDescending(l => l.constant).ThenByDescending(l => l.index).First();
+            long mtime = 0;
+            if (t.Owned)
+            {
+                try { mtime = new DirectoryInfo(t.Folder).LastWriteTimeUtc.Ticks / TimeSpan.TicksPerMillisecond; }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
             }
-            return list;
-        }
+            bool stock = !t.Owned && string.Equals(t.pack, "A000", StringComparison.OrdinalIgnoreCase);
+            return (object)new
+            {
+                musicId = t.id,
+                title = t.title ?? "",
+                artist = t.artist ?? "",
+                designer = levels.OrderByDescending(l => l.constant).Select(l => l.designer).FirstOrDefault(n => n.Length != 0) ?? "",
+                genre = t.genre ?? "",
+                bpm = Math.Round(Number(t.bpm), 1),
+                maxConst = top.constant,
+                maxNotes = levels.Max(l => l.notes),
+                dx = t.id >= 10000 && t.id < 100000,
+                hasMovie = t.HasMovie,
+                longMusic = t.Long,
+                @base = stock,
+                owned = t.Owned,
+                category = t.custom ? "custom" : "official",
+                pack = t.pack ?? "",
+                packLabel = t.Owned ? "我的谱库" : stock ? "游戏本体" : (t.custom ? "自制曲包 " : "扩展包 ") + t.pack,
+                version = t.custom ? "自制" : VersionName(t.AddedName),
+                versionId = t.custom ? 99 : Math.Max(0, t.Added),
+                mtime,
+                levels
+            };
+        }).ToArray();
 
-        internal static object[] BuildPackSummaries(MusicLibrary lib, string packagePath)
+        private static double Number(string text) =>
+            double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) && value > 0 ? value : 0;
+
+        // Music.xml writes "maimaDXPLUS" and "FESTiVALPLUS".
+        private static string VersionName(string name) =>
+            Regex.Replace(name.Replace("maimaDX", "maimai DX"), @"(?<=\w)PLUS$", " PLUS");
+
+        internal static object[] BuildPackSummaries(MusicLibrary lib)
         {
             var packs = new List<object>();
             bool ownEnabled = CartridgeSlot.ChartsEnabled;
@@ -247,10 +224,10 @@ namespace AmeLauncher
             {
                 packs.Add(new
                 {
-                    name = "A950",
-                    label = "我的私有谱库 (dist/charts)",
+                    name = MusicLibrary.OwnCode,
+                    label = "我的谱库",
                     @base = false,
-                    ours = false,
+                    owned = true,
                     enabled = ownEnabled,
                     songs = ownSongs.Count,
                     sampleSongs = ownSongs.Take(3).Select(s => s.title).ToArray()
@@ -265,9 +242,9 @@ namespace AmeLauncher
                     packs.Add(new
                     {
                         name = grp.Key,
-                        label = isA000 ? "游戏本体曲库" : $"卡带扩展包 {grp.Key}（只读挂载）",
+                        label = isA000 ? "游戏本体" : "游戏目录里的扩展包",
                         @base = isA000,
-                        ours = true, // Cartridge packs are read-only protected
+                        owned = false, // the game folder is only read
                         enabled = true,
                         songs = grp.Count(),
                         sampleSongs = grp.Take(3).Select(s => s.title).ToArray()
@@ -275,52 +252,6 @@ namespace AmeLauncher
                 }
             }
             return packs.ToArray();
-        }
-
-        private static int ParseVersionHint(string pack, bool custom, int id)
-        {
-            if (custom) return 99;
-            int rem = id % 10000;
-            if (rem < 400) return Math.Max(1, rem / 30 + 1);
-            if (!string.IsNullOrEmpty(pack) && pack.Length == 4 && int.TryParse(pack.Substring(1), out int pNum))
-                return Math.Min(60, 13 + pNum / 15);
-            return Math.Min(60, 13 + (rem % 1200) / 30);
-        }
-
-        private static int EstimateNotes(double c) =>
-            c <= 0 ? 350 : (int)Math.Round(120 + Math.Pow(Math.Max(1.0, c), 2.15) * 4.2);
-
-        private static readonly Regex TRecAllRx = new Regex(@"^T_REC_ALL\s+(\d+)", RegexOptions.Multiline | RegexOptions.Compiled);
-
-        private static int ReadMa2NoteCount(string folder, string fileName, double c)
-        {
-            if (string.IsNullOrEmpty(folder) || string.IsNullOrEmpty(fileName)) return EstimateNotes(c);
-            string full = Path.Combine(folder, fileName);
-            if (NoteCountCache.TryGetValue(full, out int cached)) return cached;
-            int count = 0;
-            try
-            {
-                string target = File.Exists(full) ? full : Path.Combine(folder, Path.GetFileNameWithoutExtension(fileName) + "_L.ma2");
-                if (File.Exists(target))
-                {
-                    // T_REC_ALL is in the footer of every .ma2 file (last ~1.5 KB)
-                    using (var fs = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                    {
-                        int len = (int)Math.Min(2048, fs.Length);
-                        fs.Seek(-len, SeekOrigin.End);
-                        byte[] tail = new byte[len];
-                        int rd = fs.Read(tail, 0, len);
-                        string txt = Encoding.ASCII.GetString(tail, 0, rd);
-                        var m = TRecAllRx.Match(txt);
-                        if (m.Success && int.TryParse(m.Groups[1].Value, out int parsed) && parsed > 0)
-                            count = parsed;
-                    }
-                }
-            }
-            catch { }
-            if (count <= 0) count = EstimateNotes(c);
-            NoteCountCache[full] = count;
-            return count;
         }
     }
 }

@@ -1,3 +1,5 @@
+// The page's only way to the launcher. Every channel here has a case in MainForm.DispatchRpc, and every
+// channel the launcher pushes has an api.on in the page; tests/UiContractChecks.py compares all three.
 (() => {
   if (window !== window.top) return;
   const webview = window.chrome && window.chrome.webview;
@@ -13,13 +15,12 @@
         if (!reply) return;
         pending.delete(data.id);
         if (data.ok) reply.resolve(data.value);
-        else reply.reject(new Error(data.error || 'RPC failed'));
+        else reply.reject(new Error(data.error || '没有完成'));
         return;
       }
-      if (data.ch) {
-        for (const listener of listeners.get(data.ch) || []) {
-          try { listener(data.value); } catch (_) {}
-        }
+      for (const listener of listeners.get(data.ch) || []) {
+        try { listener(data.value); }
+        catch (error) { call('ui-error', `${data.ch}: ${error.stack || error}`); }
       }
     });
   }
@@ -31,11 +32,8 @@
       pending.set(id, { resolve, reject });
       try {
         const message = { id, ch, args };
-        if (files && files.length && webview.postMessageWithAdditionalObjects) {
-          webview.postMessageWithAdditionalObjects(message, files);
-        } else {
-          webview.postMessage(message);
-        }
+        if (files && files.length) webview.postMessageWithAdditionalObjects(message, files);
+        else webview.postMessage(message);
       } catch (error) {
         pending.delete(id);
         reject(error);
@@ -45,66 +43,86 @@
 
   const call = (ch, ...args) => request(ch, args);
   const ngo = {
+    // window, messages
     state: () => call('state'),
-    uiError: msg => call('ui-error', msg),
-    drop: (files, hint) => request('drop', hint ? [hint] : [], files ? Array.from(files) : null),
+    uiError: text => call('ui-error', text),
+    jineAction: (id, index) => call('jine-action', id, index),
+    win: what => call('win', what),
+    openFolder: kind => call('open-folder', kind || 'game'),
     pick: kind => call('pick', kind),
-    setupRun: o => call('setup-run', o),
-    setupFinish: o => call('setup-finish', o),
+    drop: (files, hint) => request('drop', hint ? [hint] : [], files ? Array.from(files) : null),
+
+    // first start
+    setupRun: () => call('setup-run'),
     setupCancel: () => call('setup-cancel'),
-    setupSkip: () => call('setup-skip'),
-    deernetKeychip: () => call('deernet-keychip'),
-    modAdd: () => call('mod-add'),
-    pluginToggle: (id, on) => call('plugin-toggle', id, on),
-    pluginSdkProtocol: () => call('plugin-sdk-protocol'),
-    profileSelect: id => call('profile-select', id),
-    profileSave: o => call('profile-save', o),
-    networkHeal: () => call('network-heal'),
-    killStaleGame: () => call('kill-stale-game'),
-    chartDelete: (id, packPath) => call('chart-delete', id, packPath || ''),
-    chartAdd: () => call('chart-add'),
-    chartOnlineList: o => call('chart-online-list', o),
-    chartOnlineThumb: url => call('chart-online-thumb', url),
-    chartOnlineImport: o => call('chart-online-import', o),
-    accountGet: () => call('account-get'),
-    accountSet: o => call('account-set', o),
-    randomCard: () => call('random-card'),
+    setupFinish: account => call('setup-finish', account),
+
+    // the game
     start: () => call('start'),
     stop: () => call('stop'),
     focus: () => call('focus'),
     cardSwipe: () => call('card-swipe'),
-    packToggle: (n, on) => call('pack-toggle', n, on),
-    packDelete: n => call('pack-delete', n),
-    settingsSet: o => call('settings-set', o),
+    killStaleGame: () => call('kill-stale-game'),
     report: () => call('report'),
-    resetDisplay: () => call('reset-display'),
-    flashDisplay: m => call('flash-display', m),
+    expertDiagnose: () => call('expert-diagnose'),
+
+    // channels, account, cards
+    profileSelect: id => call('profile-select', id),
+    profileSave: channel => call('profile-save', channel),
+    profileDelete: id => call('profile-delete', id),
+    networkHeal: () => call('network-heal'),
+    accountGet: () => call('account-get'),
+    accountSet: account => call('account-set', account),
+    randomCard: () => call('random-card'),
+    cardAdd: card => call('card-add', card),
+    cardUse: code => call('card-use', code),
+    cardDelete: code => call('card-delete', code),
+
+    // songs
+    chartAdd: () => call('chart-add'),
+    chartDelete: id => call('chart-delete', id),
+    packToggle: (name, on) => call('pack-toggle', name, on),
+    chartOnlineList: query => call('chart-online-list', query),
+    chartOnlineThumb: url => call('chart-online-thumb', url),
+    chartOnlineImport: song => call('chart-online-import', song),
+
+    // scores
+    scores: () => call('scores'),
+    scoresFolder: () => call('scores-folder'),
+    scoresExport: () => call('scores-export'),
+    scoresImport: () => call('scores-import'),
+    scoresClaim: () => call('scores-claim'),
+    scoresUndo: file => call('scores-undo', file),
+    scoresNotMine: (music, level, on) => call('scores-not-mine', music, level, on),
+
+    // controller
     controllerGet: () => call('controller-get'),
-    touchSerialStart: port => call('touch-serial-start', port),
-    touchSerialStop: () => call('touch-serial-stop'),
+    controllerSet: (key, value) => call('controller-set', key, value),
     hidStart: () => call('hid-start'),
     hidStop: () => call('hid-stop'),
-    vendorTool: kind => call('vendor-tool', kind),
-    vendorToolPick: kind => call('vendor-tool-pick', kind),
-    vendorToolOpen: kind => call('vendor-tool-open', kind),
-    vendorToolClose: kind => call('vendor-tool-close', kind),
-    vendorToolUpdate: kind => call('vendor-tool-update', kind),
-    vendorToolFolder: kind => call('vendor-tool-folder', kind),
+    vendorTool: () => call('vendor-tool'),
+    vendorToolPick: () => call('vendor-tool-pick'),
+    vendorToolOpen: () => call('vendor-tool-open'),
+    vendorToolClose: () => call('vendor-tool-close'),
+    vendorToolUpdate: () => call('vendor-tool-update'),
+    vendorToolFolder: () => call('vendor-tool-folder'),
     usbSuspend: () => call('usb-suspend'),
     usbSuspendDisable: () => call('usb-suspend-disable'),
     openPowerOptions: () => call('open-power-options'),
     openSoundSettings: () => call('open-sound-settings'),
-    controllerSet: (k, v) => call('controller-set', k, v),
-    openFolder: kind => call('open-folder', kind || 'game'),
-    openLogs: () => call('open-logs'),
-    openDeerNetRegister: () => call('open-deernet-register'),
-    jineAction: (id, index) => call('jine-action', id, index),
+
+    // settings, plugins
+    settingsSet: patch => call('settings-set', patch),
+    flashDisplay: screen => call('flash-display', screen),
+    resetDisplay: () => call('reset-display'),
     sinmodConfigGet: () => call('sinmod-config-get'),
     sinmodConfigSet: patch => call('sinmod-config-set', patch),
-    expertDiagnose: () => call('expert-diagnose'),
+    modAdd: () => call('mod-add'),
+    pluginToggle: (id, on) => call('plugin-toggle', id, on),
+    pluginSdkProtocol: () => call('plugin-sdk-protocol'),
     mcpAgentsList: () => call('mcp-agents-list'),
     mcpAgentRegister: id => call('mcp-agent-register', id),
-    win: w => call('win', w),
+
     on: (ch, fn) => {
       if (!listeners.has(ch)) listeners.set(ch, []);
       listeners.get(ch).push(fn);

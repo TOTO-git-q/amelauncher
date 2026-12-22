@@ -131,6 +131,7 @@ namespace AmeLauncher
                 case 3: return new {id,tUs,kind="song",stage=a};
                 case 4: return new {id,tUs,kind="cleanup",stage=a,elapsedUs=b};
                 case 5: return new {id,tUs,kind="unity",frame=a,intervalUs=b,page=c};
+                case 6 when d==4: return new {id,tUs,kind="music",unityFrame=a,playedUs=unchecked((int)b),syncedUs=c==uint.MaxValue ? (int?)null : unchecked((int)c)};
                 case 6: return new {id,tUs,kind="motion",unityFrame=a,chartUs=unchecked((int)b),drawUs=unchecked((int)c),mode=d};
                 case 7: return new {id,tUs,kind="work",job=a,elapsedUs=b,collections=c,count=d};
                 case 8: return new {id,tUs,kind="memory",availableMiB=Known(a),commitMiB=Known(b),

@@ -353,6 +353,10 @@ namespace AmeRuntime.ModHost
             });
         }
 
+        /// <summary>An action of the host itself. Plugins do not find it among the registered ones.</summary>
+        internal void RegisterOwn(string actionId, Action handler) =>
+            _handlers.Add(actionId, new List<Action<ActionInvocation>> { _ => handler() });
+
         internal bool HasHandler(string actionId) =>
             !string.IsNullOrWhiteSpace(actionId) &&
             !string.Equals(actionId, "none", StringComparison.OrdinalIgnoreCase) &&

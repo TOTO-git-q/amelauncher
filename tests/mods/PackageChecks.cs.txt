@@ -76,7 +76,7 @@ public static class PackageChecks
         Write(path+"/plugin.json",spec);
         File.Copy("Probe.dll",path+"/Probe.dll");
     }
-    static string Toggle(string id,bool running=false){return (string)Call("ModVault","Toggle",cfg,id,running);}
+    static void Toggle(string id,bool running=false){Call("ModVault","SetEnabled",cfg,id,!Enabled(id),running,null);}
     static bool Enabled(string id){return cfg.Mods[id]["enable"]=="1";}
     static void Packages()
     {

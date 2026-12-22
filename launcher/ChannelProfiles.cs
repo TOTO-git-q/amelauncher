@@ -11,6 +11,8 @@ namespace AmeLauncher
             n.Profiles?.FirstOrDefault(p => p != null && !string.IsNullOrWhiteSpace(id) &&
                 string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
 
+        internal static bool Offline(AmeNetwork n) => string.Equals(n.Mode, "offline", StringComparison.OrdinalIgnoreCase);
+
         internal static void Select(AmeNetwork n, string id)
         {
             bool builtin = id == "online" || id == "offline";
@@ -27,26 +29,58 @@ namespace AmeLauncher
             var active = offline || builtin ? primary : custom;
             n.PrimaryOnline = active == primary ? null : primary;
             n.Server = active.Server;
-            n.AimeDb = string.IsNullOrWhiteSpace(active.AimeDb) ? primary.AimeDb : active.AimeDb;
+            n.AimeDb = string.IsNullOrWhiteSpace(active.AimeDb) ? CardServer(active.Server) : active.AimeDb;
             n.Keychip = string.IsNullOrWhiteSpace(active.Keychip) ? primary.Keychip : active.Keychip;
             n.ActiveProfile = custom?.Id ?? id;
             n.Mode = offline ? "offline" : "online";
         }
 
-        internal static void UpdateAccount(AmeNetwork n, string server, string key)
+        /// <summary>
+        /// Where a server's cards are looked up when nobody named another place: at the server itself. A different
+        /// channel's card server answers with that channel's player number, and here it is somebody else's.
+        /// </summary>
+        internal static string CardServer(string server)
+        {
+            string host = Host(server);
+            return string.Equals(host, "play.mumur.net", StringComparison.OrdinalIgnoreCase) ? "aime.mumur.net" : host;
+        }
+
+        private static string Host(string server)
+        {
+            string host = (server ?? "").Trim();
+            int scheme = host.IndexOf("://", StringComparison.Ordinal);
+            if (scheme >= 0) host = host.Substring(scheme + 3);
+            return host.Split('/')[0].Split(':')[0];
+        }
+
+        /// <summary>Changes the settings of the channel in use; offline that is the main one. Blank fields stay as they are.</summary>
+        internal static void UpdateAccount(AmeNetwork n, string server, string aimeDb, string key)
         {
             var custom = Find(n, n.ActiveProfile);
-            bool useCustom = custom != null && !string.Equals(n.Mode, "offline", StringComparison.OrdinalIgnoreCase);
-            if (!string.IsNullOrWhiteSpace(server))
+            if (Offline(n)) custom = null;
+            if (!string.IsNullOrWhiteSpace(server) && !string.Equals(server, n.Server, StringComparison.OrdinalIgnoreCase))
             {
                 n.Server = server;
-                if (useCustom) custom.Server = server;
+                if (custom != null) custom.Server = server;
+                // The old card server belongs to the old server.
+                if (string.IsNullOrWhiteSpace(aimeDb) || string.Equals(aimeDb, n.AimeDb, StringComparison.OrdinalIgnoreCase)) aimeDb = CardServer(server);
+            }
+            if (!string.IsNullOrWhiteSpace(aimeDb))
+            {
+                n.AimeDb = aimeDb;
+                if (custom != null) custom.AimeDb = aimeDb;
             }
             if (!string.IsNullOrWhiteSpace(key) && n.Keychip != key)
             {
                 n.Keychip = key;
-                if (useCustom) custom.Keychip = key;
+                if (custom != null) custom.Keychip = key;
             }
+        }
+
+        internal static void Remove(AmeNetwork n, string id)
+        {
+            if (string.Equals(n.ActiveProfile, id, StringComparison.OrdinalIgnoreCase)) Select(n, "online");
+            n.Profiles?.RemoveAll(p => p != null && string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase));
         }
     }
 }

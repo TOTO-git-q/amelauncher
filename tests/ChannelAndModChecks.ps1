@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 $root=Join-Path $Temp ('ame-settings-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path "$root\runtime","$root\mods" -Force|Out-Null
 Copy-Item -LiteralPath "$Dist\AmeLauncher.exe" -Destination $root
-foreach($mod in Get-ChildItem "$Dist\mods" -Directory){
+foreach($mod in Get-ChildItem "$Dist\mods" -Directory|Where-Object Name -in 'ame-hud','maimai-pet','ngo-style'){
   $dir=Join-Path "$root\mods" $mod.Name
   New-Item -ItemType Directory -Path $dir|Out-Null
   foreach($entry in Get-ChildItem $mod.FullName -File){Copy-Item -LiteralPath $entry.FullName -Destination $dir}
@@ -25,12 +25,12 @@ foreach($id in @('local','other','online','local','guest','online','local','offl
  $n=$cfg.Network
  Assert-AmeSetting ($n.ActiveProfile -eq $id) 'channel id'
  if($id -eq 'local'){Assert-AmeSetting ($n.Server -eq '127.0.0.1' -and $n.AimeDb -eq '127.0.0.1' -and $n.Keychip -eq 'test') 'local'}
- elseif($id -eq 'other'){Assert-AmeSetting ($n.Server -eq 'other.example' -and $n.AimeDb -eq 'a.example' -and $n.Keychip -eq 'primary') 'other'}
+ elseif($id -eq 'other'){Assert-AmeSetting ($n.Server -eq 'other.example' -and $n.AimeDb -eq 'other.example' -and $n.Keychip -eq 'primary') 'other'}
  else{Assert-AmeSetting ($n.Server -eq 'cloud.example' -and $n.AimeDb -eq 'a.example' -and $n.Keychip -eq 'primary') 'default'}
  Assert-AmeSetting (($n.Mode -eq 'offline') -eq ($id -in 'offline','guest')) 'offline mode'
 }
 [AmeLauncher.ConfigStore]::Save("$root\ame.json",$cfg)
-foreach($id in @('partner-live2d','ngo-style','ame-hud')){
+foreach($id in @('maimai-pet','ngo-style','ame-hud')){
  foreach($on in @($false,$false,$true,$true)){
    $args2=[object[]]@($cfg,$id,$on,$false,'')
    $ok=$setMod.Invoke($null,$args2)
@@ -40,7 +40,7 @@ foreach($id in @('partner-live2d','ngo-style','ame-hud')){
    Assert-AmeSetting ($cfg.Mods[$id]['enable'] -eq [string][int]$on) 'persisted mod state'
  }
 }
-$args2=[object[]]@($cfg,'partner-live2d',$false,$true,'')
+$args2=[object[]]@($cfg,'ngo-style',$false,$true,'')
 Assert-AmeSetting (!$setMod.Invoke($null,$args2)) 'blocked while playing'
 Assert-AmeSetting ((Get-Content "$root\ame.json" -Raw -Encoding UTF8|ConvertFrom-Json).keep.v -eq 17) 'unknown config preserved'
 Write-Output "PASS settings $script:count"

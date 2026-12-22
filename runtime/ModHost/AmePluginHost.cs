@@ -80,6 +80,9 @@ namespace AmeRuntime.ModHost
             OverlayMenu = new AmeOverlayMenu();
             AssetOverrides = new AmeAssetOverrideHub();
             PartnerSlots = new AmePartnerSlotHub();
+            // Built in, so a side button can be given a use without any mod.
+            Actions.RegisterOwn("card.swipe", Patches.ArcadeFlow.SwipeAtLogin);
+            Actions.RegisterOwn("card.next", Patches.ArcadeFlow.NextCard);
 
             if (coreHarmony != null)
             {
@@ -98,7 +101,7 @@ namespace AmeRuntime.ModHost
             if (coreHarmony!=null) ThemeService.Begin();
             Activate(initial);
             if (coreHarmony!=null) ThemeService.Bind(coreHarmony);
-            _watch = _catalog.All.Any(u => u.Spec.CanToggle) && !string.IsNullOrEmpty(AmeRuntimeConfig.ConfigPath);
+            _watch = !string.IsNullOrEmpty(AmeRuntimeConfig.ConfigPath);
             _nextCheck = Environment.TickCount + 2000;
             if (_watch) _lastWrite = File.GetLastWriteTimeUtc(AmeRuntimeConfig.ConfigPath);
         }
@@ -248,6 +251,7 @@ namespace AmeRuntime.ModHost
                 if (stamp == _lastWrite || !File.Exists(path)) return;
                 var mods = ModPreferences.Read(path);
                 _lastWrite = stamp;
+                if (AmeRuntimeConfig.TakeLive()) Patches.ArcadeFlow.TakeWallet();
                 Refresh(mods);
             }
             catch (Exception e) { AmeLog.Warn("[ModHost] Preferences unchanged", e); }
@@ -269,15 +273,8 @@ namespace AmeRuntime.ModHost
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        private static void PollUnityKeyboardShortcuts(ref uint mask)
+        private static void AddKeyboardSideButtons(ref uint mask)
         {
-            if (UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.F8))
-                Actions.TryInvoke("hud.toggle", 0);
-            if (Lifecycle != null && !Lifecycle.IsInGameplay && UnityEngine.Input.GetKeyDown(UnityEngine.KeyCode.F7))
-            {
-                if (!Actions.TryInvoke("features.toggle", 0))
-                    Actions.TryInvoke("menu.toggle", 0);
-            }
             if (UnityEngine.Input.GetKey(UnityEngine.KeyCode.Alpha3)) mask |= Patches.AmePulseBridge.BTN_SELECT;
             if (UnityEngine.Input.GetKey(UnityEngine.KeyCode.Pause)) mask |= Patches.AmePulseBridge.BTN_SERVICE;
             if (UnityEngine.Input.GetKey(UnityEngine.KeyCode.ScrollLock)) mask |= Patches.AmePulseBridge.BTN_TEST;
@@ -297,12 +294,12 @@ namespace AmeRuntime.ModHost
             return Actions.HasHandler(ConfiguredSideAction(slot));
         }
 
-        private static void PollSideButtonsAndShortcuts()
+        private static void PollSideButtons()
         {
             if (Actions == null) return;
             uint mask = Patches.AmePulseBridge.RawButtonMask;
             if (IsUnityRuntimeLoaded())
-                PollUnityKeyboardShortcuts(ref mask);
+                AddKeyboardSideButtons(ref mask);
 
             uint rising = mask & ~_prevSideMask;
             _prevSideMask = mask;
@@ -320,7 +317,7 @@ namespace AmeRuntime.ModHost
         {
             if (_watch && Lifecycle.Pages.CanMaintain &&
                 unchecked(Environment.TickCount - _nextCheck) >= 0) PollPreferences();
-            PollSideButtonsAndShortcuts();
+            PollSideButtons();
             Dispatch(Update);
         }
 

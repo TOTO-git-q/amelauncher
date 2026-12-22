@@ -67,9 +67,6 @@ namespace AmeRuntime.Patches
         private const uint CONSUME_TOUCH    = 1u << 0;
         private const uint LED_MASK_CABINET = 0x17u; // Buttons + Body + Billboard + Indicators (preserves Aime LED!)
 
-        [DllImport("ame_kernel.dll", CharSet = CharSet.Unicode)]
-        private static extern void AmeAllsSetActiveCard(string accessCode20);
-
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int PulseReadExDelegate(ref AmePulseInputNative input, uint cbSize, uint consumeFlags);
 
@@ -231,16 +228,15 @@ namespace AmeRuntime.Patches
             if (_live.AimeSeq != _lastAimeSeq && _live.AimeSeq != 0)
             {
                 _lastAimeSeq = _live.AimeSeq;
-                byte[] buf = new byte[24];
                 fixed (byte* p = _live.AimeCard)
                 {
                     int len = 0;
-                    while (len < 23 && p[len] != 0) { buf[len] = p[len]; len++; }
+                    while (len < 23 && p[len] != 0) len++;
                     if (len >= 16)
                     {
-                        string code = Encoding.ASCII.GetString(buf, 0, len);
-                        AmeLog.Info($"[AmePulse] Live Aime card tap received via manifold ({len} digits).");
-                        try { AmeAllsSetActiveCard(code); } catch { }
+                        // Core_execute reads the tap itself while a scan runs. The card is not made the active card:
+                        // a friend's card on the reader must not become what Enter swipes afterwards.
+                        AmeLog.Info($"[AmePulse] Live card tap received via manifold ({(p[0] == (byte)'F' ? "FeliCa" : "access code")}).");
                     }
                 }
             }

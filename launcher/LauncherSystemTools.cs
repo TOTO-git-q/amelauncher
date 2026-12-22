@@ -3,34 +3,15 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading;
-using System.Threading.Tasks;
-using System.Web.Script.Serialization;
-using SinMod.Core.Shared;
+using Ame.Packages;
 
 namespace AmeLauncher
 {
     internal static class LauncherSystemTools
     {
-        public const string OAuthCallbackArg = "--oauth-callback";
-        private const string DeerScheme = "com.bluedeer233.sinlauncher";
-        private const string DeerClient = "sin-launcher";
-        private static readonly object DeerGate = new object();
-        private static CancellationTokenSource _deerWaiting;
-
-        internal static bool TryForwardOAuth(string[] args)
-        {
-            if (args == null || args.Length < 2 || !string.Equals(args[0], OAuthCallbackArg, StringComparison.OrdinalIgnoreCase))
-                return false;
-            try { NativeUriCallback.Forward(DeerScheme, args[1]).GetAwaiter().GetResult(); }
-            catch { }
-            return true;
-        }
-
         internal static string GenerateRandomCard()
         {
             byte[] buf = new byte[20];
@@ -45,91 +26,9 @@ namespace AmeLauncher
         internal static bool IsValidCard(string code) =>
             !string.IsNullOrWhiteSpace(code) && Regex.IsMatch(code.Trim(), @"^\d{20}$");
 
+        // The kernel keeps 31 characters.
         internal static bool IsValidKeychip(string key) =>
-            !string.IsNullOrWhiteSpace(key) && Regex.IsMatch(key.Trim(), @"^[A-Za-z0-9-]{8,40}$");
-
-        internal static void OpenDeerNetRegister()
-        {
-            try { Process.Start(new ProcessStartInfo(NativeUriCallback.Issuer + "/") { UseShellExecute = true }); }
-            catch { }
-        }
-
-        internal static async Task<object> FetchDeerNetKeychipAsync(Action<string> notify)
-        {
-            var cancel = new CancellationTokenSource();
-            lock (DeerGate)
-            {
-                _deerWaiting?.Cancel();
-                _deerWaiting = cancel;
-            }
-            try
-            {
-                string verifier = RandomToken(), state = RandomToken();
-                string code;
-                string exePath = Process.GetCurrentProcess().MainModule.FileName;
-                NativeUriCallback.Register(DeerScheme, "URL:AmeLauncher", exePath, OAuthCallbackArg);
-                using (var callback = new NativeUriCallback(DeerScheme, state))
-                {
-                    var query = new Dictionary<string, string>
-                    {
-                        ["client_id"] = DeerClient,
-                        ["response_type"] = "code",
-                        ["scope"] = "keychip",
-                        ["redirect_uri"] = NativeUriCallback.RedirectUri(DeerScheme),
-                        ["state"] = state,
-                        ["code_challenge"] = Challenge(verifier),
-                        ["code_challenge_method"] = "S256"
-                    };
-                    using (Process.Start(new ProcessStartInfo(NativeUriCallback.Issuer + "/aqua/settings-authorize?" + FormEncode(query)) { UseShellExecute = true })) { }
-                    notify?.Invoke("已在浏览器打开鹿网，请登录后点击「授权并返回应用」…");
-                    code = await callback.Wait(cancel.Token).ConfigureAwait(false);
-                }
-
-                var req = (HttpWebRequest)WebRequest.Create(NativeUriCallback.Issuer + "/aqua/api/settings/keychip");
-                req.Method = "POST";
-                req.ContentType = "application/x-www-form-urlencoded";
-                req.Timeout = req.ReadWriteTimeout = 30000;
-                req.AllowAutoRedirect = false;
-                byte[] body = Encoding.UTF8.GetBytes(FormEncode(new Dictionary<string, string>
-                {
-                    ["client_id"] = DeerClient,
-                    ["code"] = code,
-                    ["code_verifier"] = verifier,
-                    ["redirect_uri"] = NativeUriCallback.RedirectUri(DeerScheme)
-                }));
-                using (var s = await req.GetRequestStreamAsync().ConfigureAwait(false))
-                    await s.WriteAsync(body, 0, body.Length).ConfigureAwait(false);
-
-                WebResponse resp;
-                try { resp = await req.GetResponseAsync().ConfigureAwait(false); }
-                catch (WebException we) when (we.Response != null) { resp = we.Response; }
-
-                using (resp)
-                using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                {
-                    string txt = await reader.ReadToEndAsync().ConfigureAwait(false);
-                    var parsed = new JavaScriptSerializer().DeserializeObject(txt) as IDictionary<string, object>;
-                    bool ok = parsed != null && parsed.TryGetValue("success", out var sv) && sv is bool b && b;
-                    string keychip = parsed != null && parsed.TryGetValue("keychip", out var kv) ? kv?.ToString() : "";
-                    if (!ok || string.IsNullOrWhiteSpace(keychip))
-                        return new { ok = false, error = "鹿网未返回有效 Keychip，请稍后再试" };
-                    return new { ok = true, keychip = keychip.Trim() };
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                return new { ok = false, error = "授权等待已取消或超时" };
-            }
-            catch (Exception ex)
-            {
-                return new { ok = false, error = "获取失败：" + ex.Message };
-            }
-            finally
-            {
-                lock (DeerGate) { if (_deerWaiting == cancel) _deerWaiting = null; }
-                cancel.Dispose();
-            }
-        }
+            !string.IsNullOrWhiteSpace(key) && Regex.IsMatch(key.Trim(), @"^[A-Za-z0-9-]{8,31}$");
 
         internal sealed class UsbSuspendInfo
         {
@@ -204,50 +103,41 @@ namespace AmeLauncher
             return killed;
         }
 
-        internal static string DetectControllerKind(AmeConfig cfg, TopologySnapshotDto topo)
+        internal sealed class DriverToolDto
         {
-            string saved = cfg?.Pulse?.ControllerKind;
-            if (!string.IsNullOrWhiteSpace(saved) && !string.Equals(saved, "auto", StringComparison.OrdinalIgnoreCase))
-                return saved;
-            var devs = PulseHost.EnumerateDevices();
-            if (devs.Any(d => string.Equals(d.BusKind, "Maimoller", StringComparison.OrdinalIgnoreCase))) return "maimoller";
-            if (devs.Any(d => string.Equals(d.BusKind, "ADX", StringComparison.OrdinalIgnoreCase))) return "adx";
-            return "keep";
-        }
-
-        internal sealed class VendorToolInfo
-        {
-            public string kind { get; set; }
             public string path { get; set; }
-            public string version { get; set; }
+            public string name { get; set; }
             public bool running { get; set; }
         }
 
-        internal static VendorToolInfo GetVendorToolStatus(AmeConfig cfg, string kind)
+        internal static string DriverFolder => Path.Combine(LauncherPaths.DistRoot, "tools", "drivers", "controller");
+
+        /// <summary>The controller maker's own program: the one the player picked, else the one unpacked here.</summary>
+        internal static DriverToolDto DriverTool(AmeConfig cfg)
         {
-            string path = cfg?.Pulse?.DriverToolPath;
-            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            string path = cfg.Pulse.DriverToolPath;
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) path = MainProgram(DriverFolder);
+            if (path == null) return new DriverToolDto();
+            var running = Processes(path).ToList();
+            foreach (var p in running) p.Dispose();
+            return new DriverToolDto { path = path, name = Path.GetFileName(path), running = running.Count != 0 };
+        }
+
+        /// <summary>The program nearest to the top of a folder; of several there, the largest.</summary>
+        internal static string MainProgram(string folder) => !Directory.Exists(folder) ? null :
+            Directory.EnumerateFiles(folder, "*.exe", SearchOption.AllDirectories).OrderBy(p => p.Count(c => c == Path.DirectorySeparatorChar))
+                .ThenByDescending(p => new FileInfo(p).Length).FirstOrDefault();
+
+        /// <summary>Running processes of exactly this file. Another program of the same name is left alone.</summary>
+        internal static IEnumerable<Process> Processes(string path)
+        {
+            foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(path)))
             {
-                string toolsDir = Path.Combine(LauncherPaths.DistRoot, "tools", "drivers", kind ?? "controller");
-                if (Directory.Exists(toolsDir))
-                    path = Directory.EnumerateFiles(toolsDir, "*.exe", SearchOption.AllDirectories).FirstOrDefault();
+                string file = null;
+                try { file = p.MainModule?.FileName; }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception || ex is InvalidOperationException) { }
+                if (string.Equals(file, path, StringComparison.OrdinalIgnoreCase)) yield return p; else p.Dispose();
             }
-            bool exists = !string.IsNullOrWhiteSpace(path) && File.Exists(path);
-            bool running = false;
-            if (exists)
-            {
-                string procName = Path.GetFileNameWithoutExtension(path);
-                var procs = Process.GetProcessesByName(procName);
-                running = procs.Length > 0;
-                foreach (var p in procs) p.Dispose();
-            }
-            return new VendorToolInfo
-            {
-                kind = kind,
-                path = exists ? path : null,
-                version = exists ? Path.GetFileName(path) : null,
-                running = running
-            };
         }
 
         private sealed class AgentSpec
@@ -276,7 +166,7 @@ namespace AmeLauncher
             {
                 string p = Path.Combine(home, a.RelPath);
                 string dir = Path.GetDirectoryName(p);
-                bool detected = File.Exists(p) || (!string.IsNullOrEmpty(dir) && Directory.Exists(dir));
+                bool detected = File.Exists(p) || (dir != home && Directory.Exists(dir));
                 bool registered = IsMcpRegistered(p, a.Format);
                 list.Add(new { id = a.Id, name = a.Name, path = p, detected, registered });
             }
@@ -309,19 +199,19 @@ namespace AmeLauncher
                         text = Regex.Replace(text, @"^\s*\[mcp_servers\.amelauncher\][\s\S]*?(?=^\s*\[|\z)", block.TrimStart() + "\n", RegexOptions.Multiline);
                     else
                         text = text.TrimEnd() + "\n" + block;
-                    File.WriteAllText(path, text, new UTF8Encoding(false));
+                    LocalStore.Text(path, text);
                 }
                 else
                 {
                     var root = File.Exists(path)
-                        ? (Ame.Packages.AmeJson.Parse(File.ReadAllText(path, Encoding.UTF8)) as Ame.Packages.JsonObject ?? new Ame.Packages.JsonObject())
-                        : new Ame.Packages.JsonObject();
+                        ? (AmeJson.Parse(File.ReadAllText(path, Encoding.UTF8)) as JsonObject ?? new JsonObject())
+                        : new JsonObject();
                     var servers = root.GetOrAddObject("mcpServers");
-                    var entry = new Ame.Packages.JsonObject();
+                    var entry = new JsonObject();
                     entry.Set("command", exe);
                     entry.Set("args", new List<object> { "--mcp" });
                     servers.Set("amelauncher", entry);
-                    File.WriteAllText(path, Ame.Packages.AmeJson.Write(root), new UTF8Encoding(false));
+                    LocalStore.Text(path, AmeJson.Write(root));
                 }
                 return new { ok = true, agent = spec.Name, path };
             }
@@ -338,8 +228,8 @@ namespace AmeLauncher
             {
                 string txt = File.ReadAllText(path, Encoding.UTF8);
                 if (fmt == "toml") return Regex.IsMatch(txt, @"^\s*\[mcp_servers\.amelauncher\]", RegexOptions.Multiline);
-                var obj = Ame.Packages.AmeJson.Parse(txt) as Ame.Packages.JsonObject;
-                if (obj != null && obj.TryGet("mcpServers", out var s) && s is Ame.Packages.JsonObject srv)
+                var obj = AmeJson.Parse(txt) as JsonObject;
+                if (obj != null && obj.TryGet("mcpServers", out var s) && s is JsonObject srv)
                     return srv.TryGet("amelauncher", out var am) && am != null;
                 return false;
             }
@@ -347,7 +237,7 @@ namespace AmeLauncher
         }
 
         internal static string BuildPluginSdkDoc() =>
-@"# Ame.Api & Ame.Api.Unity 原生插件协议 (AME-ZERO P8)
+@"# Ame.Api & Ame.Api.Unity 原生插件协议
 
 1. `plugin.json` 清单：
 ```json
@@ -367,25 +257,7 @@ namespace AmeLauncher
 2. 入口实现 `Ame.Api.IPlugin`（引用 `dist/runtime/Ame.Api.dll`，可选 `Ame.Api.Unity.dll`）：
    - `host is IVisitContext`：按页面/本曲/会话自动绑定并释放资源 (`OnVisit`, `OwnFor`, `CanPrepare`)
    - `host is INoteJudgements`：订阅零分配单源判定流 (`OnNoteJudged`, `OnNoteCompleted`, `OnTrackCompleted`)
-   - `host is IKernelStatus`：读取 2ns 内核遥测、Aime 卡包切换及 `ame.json` 热补丁
+   - `host is IKernelStatus`：读取内核状态、切换 Aime 卡、读 `ame.json`
    - `host is IOverlayHost`：模态焦点隔离 (`AcquireModalFocus`) 与侧键动作注册 (`RegisterAction`)";
-
-        private static string FormEncode(Dictionary<string, string> values) =>
-            string.Join("&", values.Select(kv => Uri.EscapeDataString(kv.Key) + "=" + Uri.EscapeDataString(kv.Value)));
-
-        private static string RandomToken()
-        {
-            byte[] b = new byte[32];
-            using (var r = RandomNumberGenerator.Create()) r.GetBytes(b);
-            return Base64Url(b);
-        }
-
-        private static string Challenge(string v)
-        {
-            using (var sha = SHA256.Create()) return Base64Url(sha.ComputeHash(Encoding.ASCII.GetBytes(v)));
-        }
-
-        private static string Base64Url(byte[] b) =>
-            Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     }
 }

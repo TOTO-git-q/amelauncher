@@ -464,9 +464,45 @@ struct AmeAimeJob {
     AmeAllsAimeUnitState* unit;
     LONG                  gen;
     bool                  isRegister;
+    bool                  felica;       // luid and digits come from the card's IDm/PMm first
+    uint8_t               idm[8];
+    uint8_t               pmm[8];
     uint8_t               luid[10];
     char                  digits[24];
 };
+
+// Offline, a FeliCa card's access code is its IDm in decimal, the code ARTEMiS and Aqua hand out for it.
+static void AmeAllsFelicaDecimal(const uint8_t idm[8], char out21[21]) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | idm[i];
+    for (int i = 19; i >= 0; i--) { out21[i] = (char)('0' + (int)(v % 10u)); v /= 10u; }
+    out21[20] = 0;
+}
+
+// A FeliCa card's access code: the AimeDB's, or offline its decimal IDm. Published to the unit, so the registration
+// after an AimeDB confirm (AimeUnit_acceptConfirm) registers this code.
+static bool AmeAllsResolveFelica(AmeAimeJob* job) {
+    bool ok;
+    if (g_ameCfg.offlineMode) {
+        AmeAllsFelicaDecimal(job->idm, job->digits);
+        ok = AmeAllsEncodeAccessCode(job->digits, job->luid);
+    } else {
+        int r = AmeAllsAimeFelicaLookup2Sync(g_ameCfg.aimeDbHost, g_ameCfg.aimeDbPort, g_allsGameIdA,
+                                             g_allsKeychip.shortA, job->idm, job->pmm, job->luid);
+        char line[200];
+        wsprintfA(line, "[ALLS] AimeDB felica lookup on %s: %s", g_ameCfg.aimeDbHost,
+                  r == 0 ? "access code found" : r == 1 ? "FAILED (no valid reply)" : "no access code for this card");
+        AmeAllsLog(line);
+        ok = r == 0;
+        if (ok) AmeAllsDecodeAccessCodeA(job->luid, job->digits);
+    }
+    if (ok) {
+        EnterCriticalSection(&g_allsCs);
+        if (job->unit->scanGen == job->gen) memcpy(job->unit->accessCode, job->luid, 10);
+        LeaveCriticalSection(&g_allsCs);
+    }
+    return ok;
+}
 
 static DWORD WINAPI AmeAllsAimeWorkerThread(void* param) {
     auto* job = (AmeAimeJob*)param;
@@ -475,7 +511,9 @@ static DWORD WINAPI AmeAllsAimeWorkerThread(void* param) {
     uint32_t resolvedId = 0xFFFFFFFFu;
     bool netOk = false;
 
-    if (g_ameCfg.offlineMode) {
+    if (job->felica && !AmeAllsResolveFelica(job)) {
+        // netOk stays false: the scan ends in DBAccessFail, as for a lookup that got no answer
+    } else if (g_ameCfg.offlineMode) {
         resolvedId = AmeAllsOfflineAimeId(job->digits);
         netOk = true;
     } else if (job->isRegister) {
@@ -523,15 +561,9 @@ static DWORD WINAPI AmeAllsAimeWorkerThread(void* param) {
     return 0;
 }
 
-static void AmeAllsBeginCardResolve(AmeAllsAimeUnitState* u, const char* cardDigits, bool isRegister) {
-    if (!u || !cardDigits || !cardDigits[0]) return;
-    if (__sync_val_compare_and_swap(&u->resolving, 0, 1) != 0) return;
-
-    AmeAllsEncodeAccessCode(cardDigits, u->accessCode);
-    memset(u->offlineId, 0, sizeof(u->offlineId));
-    u->offlineId[0] = 1; // AimeOfflineIdType.AccessCode
-    memcpy(u->offlineId + 1, u->accessCode, 10);
-
+// The running scan's answer for the card just put on the unit: ScanOffline answers at once with its offline id, Scan
+// looks it up in the AimeDB on a worker thread. The caller holds u->resolving and filled proto's card fields.
+static void AmeAllsDispatchResolve(AmeAllsAimeUnitState* u, const AmeAimeJob* proto) {
     if (u->busyCommand == 0 /* ScanOffline */) {
         u->aimeId = 0xFFFFFFFFu;
         u->resultValid = 1;
@@ -544,14 +576,59 @@ static void AmeAllsBeginCardResolve(AmeAllsAimeUnitState* u, const char* cardDig
 
     auto* job = (AmeAimeJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(AmeAimeJob));
     if (!job) { u->resolving = 0; return; }
+    memcpy(job, proto, sizeof(AmeAimeJob));
     job->unit = u;
     job->gen = u->scanGen;
-    job->isRegister = isRegister;
-    memcpy(job->luid, u->accessCode, 10);
-    AmeAllsDecodeAccessCodeA(u->accessCode, job->digits);
     HANDLE ht = CreateThread(nullptr, 0, &AmeAllsAimeWorkerThread, job, 0, nullptr);
     if (ht) CloseHandle(ht);
     else { u->resolving = 0; HeapFree(GetProcessHeap(), 0, job); }
+}
+
+static void AmeAllsBeginCardResolve(AmeAllsAimeUnitState* u, const char* cardDigits, bool isRegister) {
+    if (!u || !cardDigits || !cardDigits[0]) return;
+    if (__sync_val_compare_and_swap(&u->resolving, 0, 1) != 0) return;
+
+    AmeAllsEncodeAccessCode(cardDigits, u->accessCode);
+    memset(u->offlineId, 0, sizeof(u->offlineId));
+    u->offlineId[0] = 1; // AimeOfflineIdType.AccessCode
+    memcpy(u->offlineId + 1, u->accessCode, 10);
+
+    AmeAimeJob proto = {};
+    proto.isRegister = isRegister;
+    memcpy(proto.luid, u->accessCode, 10);
+    AmeAllsDecodeAccessCodeA(u->accessCode, proto.digits);
+    AmeAllsDispatchResolve(u, &proto);
+}
+
+// A FeliCa card: its access code is known only once the AimeDB answers (AmeAllsResolveFelica).
+static void AmeAllsBeginFelicaResolve(AmeAllsAimeUnitState* u, const uint8_t idm[8]) {
+    static const uint8_t kPmm[8] = { 0x00, 0xF1, 0x00, 0x00, 0x00, 0x01, 0x43, 0x00 }; // segatools' PMm for a FeliCa card
+    if (!u || !idm) return;
+    if (__sync_val_compare_and_swap(&u->resolving, 0, 1) != 0) return;
+
+    memset(u->accessCode, 0, sizeof(u->accessCode));
+    memset(u->offlineId, 0, sizeof(u->offlineId));
+    u->offlineId[0] = 2; // AimeOfflineIdType.FeliCa: IDm then PMm
+    memcpy(u->offlineId + 1, idm, 8);
+    memcpy(u->offlineId + 9, kPmm, 8);
+
+    AmeAimeJob proto = {};
+    proto.felica = true;
+    memcpy(proto.idm, idm, 8);
+    memcpy(proto.pmm, kPmm, 8);
+    AmeAllsDispatchResolve(u, &proto);
+}
+
+// "F" + 16 hex digits on the tap slot: a FeliCa card's IDm (CardReader writes it so).
+static bool AmeAllsParseFelicaTap(const char* card, uint8_t idm[8]) {
+    if (!card || card[0] != 'F') return false;
+    for (int i = 0; i < 16; i++) {
+        char c = card[1 + i];
+        int v = (c >= '0' && c <= '9') ? c - '0' : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : -1;
+        if (v < 0) return false;
+        if (i & 1) idm[i >> 1] = (uint8_t)(idm[i >> 1] | v); else idm[i >> 1] = (uint8_t)(v << 4);
+    }
+    return card[17] == 0;
 }
 
 // ----------------------------------------------------------------------------
@@ -703,8 +780,9 @@ extern "C" void WINAPI Core_execute() {
     u0->prevEnterDown = enterDown;
     // An external tap (card reader / phone / launcher over the shared page) is one ext_aime_seq step with the
     // access code still on the slot: like a card held to the reader, it is read by the scan running while it is
-    // there, once. The same card tapped again later is a new step, so a second credit reads it again.
-    bool extCardOn = snap.aime_card[0] >= '0' && snap.aime_card[0] <= '9';
+    // there, once. The same card tapped again later is a new step, so a second credit reads it again. A FeliCa card
+    // comes as 'F' + its IDm; the AimeDB gives its access code.
+    bool extCardOn = (snap.aime_card[0] >= '0' && snap.aime_card[0] <= '9') || snap.aime_card[0] == 'F';
     bool extTapNew = extCardOn && snap.aime_seq != u0->extTapSeq;
     bool scanning = u0->isBusy && u0->confirm == 0;
     if ((enterEdge || extTapNew) && !scanning) {
@@ -719,9 +797,12 @@ extern "C" void WINAPI Core_execute() {
     if (scanning) {
         if (extTapNew) {
             char extCard[24] = {};
-            for (int i = 0; i < 20; i++) extCard[i] = snap.aime_card[i];
+            for (int i = 0; i < 23; i++) extCard[i] = snap.aime_card[i];
             u0->extTapSeq = snap.aime_seq;
-            AmeAllsBeginCardResolve(u0, extCard, false);
+            uint8_t idm[8];
+            if (extCard[0] != 'F') AmeAllsBeginCardResolve(u0, extCard, false);
+            else if (AmeAllsParseFelicaTap(extCard, idm)) AmeAllsBeginFelicaResolve(u0, idm);
+            else AmeAllsLogReader("card tap ignored: malformed FeliCa id", u0->busyCommand);
         }
 
         if (u0->isBusy && (enterEdge || __sync_val_compare_and_swap(&g_allsManualScanReq, 1, 0) == 1)) {

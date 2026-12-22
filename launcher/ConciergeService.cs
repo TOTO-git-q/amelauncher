@@ -23,24 +23,6 @@ namespace AmeLauncher
     }
 
     [DataContract]
-    public sealed class ConciergeCheckItemDto
-    {
-        [DataMember(Name = "id")]     public string Id { get; set; } = "";
-        [DataMember(Name = "status")] public string Status { get; set; } = "ok"; // ok | warn | fail
-        [DataMember(Name = "title")]  public string Title { get; set; } = "";
-        [DataMember(Name = "detail")] public string Detail { get; set; } = "";
-    }
-
-    [DataContract]
-    public sealed class ConciergePreflightDto
-    {
-        [DataMember(Name = "ready")]       public bool Ready { get; set; }
-        [DataMember(Name = "serverRttMs")] public int ServerRttMs { get; set; } = -1;
-        [DataMember(Name = "aimeRttMs")]   public int AimeRttMs { get; set; } = -1;
-        [DataMember(Name = "checks")]      public List<ConciergeCheckItemDto> Checks { get; set; } = new List<ConciergeCheckItemDto>();
-    }
-
-    [DataContract]
     public sealed class ConciergeDepartureDto
     {
         internal PlaybackReport Playback { get; set; }
@@ -56,9 +38,7 @@ namespace AmeLauncher
     }
 
     /// <summary>
-    /// Out-of-process Concierge Service Shell.
-    /// Keeps ame_kernel.dll 100% ice-cold while delivering frictionless Legacy Assimilation,
-    /// Pre-Flight Diagnostics (network RTT, display/audio ergonomics, kernel ABI), and Post-Flight Departure Receipts.
+    /// Settings taken over from an older loader, whether servers and the kernel answer, and what a finished session left behind.
     /// NEVER writes a single byte into the SDEZ cartridge directory.
     /// </summary>
     public static class ConciergeService
@@ -111,7 +91,12 @@ namespace AmeLauncher
                     if (comment >= 0) val = val.Substring(0, comment).Trim();
                     if (string.IsNullOrEmpty(val)) continue;
 
-                    if (section == "dns" && key == "default")
+                    if (section == "dns" && key == "aimedb")
+                    {
+                        cfg.Network.AimeDb = val;
+                        res.ImportedItems.Add($"AimeDB -> {val} (segatools.ini)");
+                    }
+                    else if (section == "dns" && key == "default")
                     {
                         cfg.Network.Server = val;
                         res.ImportedItems.Add($"Server -> {val} (segatools.ini)");
@@ -119,7 +104,7 @@ namespace AmeLauncher
                     else if (section == "keychip" && key == "id")
                     {
                         cfg.Network.Keychip = val;
-                        res.ImportedItems.Add($"Keychip -> {val} (segatools.ini)");
+                        res.ImportedItems.Add("Keychip (segatools.ini)");
                     }
                     else if (section == "keychip" && key == "subnet")
                     {
@@ -211,105 +196,22 @@ namespace AmeLauncher
             return res;
         }
 
-        /// <summary>
-        /// Fast, non-blocking pre-flight health probe: Cartridge, Kernel Exports, Network TCP RTT, Audio & Display.
-        /// </summary>
-        public static async Task<ConciergePreflightDto> RunPreflightAsync(AmeConfig cfg, TopologySnapshotDto topo)
+        /// <summary>The server, keychip and card an older loader left next to the game; blank where there is none.</summary>
+        internal static AmeConfig FromLegacy(string package)
         {
-            var dto = new ConciergePreflightDto { Ready = true };
+            var found = new AmeConfig();
+            found.Network.Server = found.Network.AimeDb = found.Network.Keychip = "";
+            if (!string.IsNullOrEmpty(package)) AssimilateLegacy(package, found);
+            return found;
+        }
 
-            // 1) Cartridge check
-            var cart = TopologyProbe.InspectCartridge(cfg.CartridgePath);
-            if (!cart.Valid)
-            {
-                dto.Ready = false;
-                dto.Checks.Add(new ConciergeCheckItemDto { Id = "cartridge", Status = "fail", Title = "SDEZ Cartridge", Detail = cart.Error });
-            }
-            else
-            {
-                string note = cart.HasLegacyClutter
-                    ? $"{cart.DisplayName} ({cart.OptionPackCount} packs · {cart.LegacyItems.Count} legacy files bypassed cleanly)"
-                    : $"{cart.DisplayName} ({cart.OptionPackCount} packs · 100% pure stock)";
-                dto.Checks.Add(new ConciergeCheckItemDto { Id = "cartridge", Status = "ok", Title = "SDEZ Cartridge", Detail = note });
-            }
-
-            // 2) Kernel ABI check (ame_kernel.dll core exports)
-            string kernelDll = Path.Combine(LauncherPaths.RuntimeDir, "ame_kernel.dll");
-            bool kernelOk = false;
-            if (File.Exists(kernelDll))
-            {
-                IntPtr h = LoadLibraryW(kernelDll);
-                if (h != IntPtr.Zero)
-                {
-                    kernelOk = GetProcAddress(h, "Core_execute") != IntPtr.Zero
-                            && GetProcAddress(h, "GetHttpEncryptHeader") != IntPtr.Zero
-                            && GetProcAddress(h, "AmePulseReadEx") != IntPtr.Zero
-                            && GetProcAddress(h, "AmePulseWriteLedMasked") != IntPtr.Zero
-                            && GetProcAddress(h, "AmePulseStop") != IntPtr.Zero;
-                }
-            }
-            if (!kernelOk) dto.Ready = false;
-            dto.Checks.Add(new ConciergeCheckItemDto
-            {
-                Id = "kernel",
-                Status = kernelOk ? "ok" : "fail",
-                Title = "AME-ZERO Silicon Kernel",
-                Detail = kernelOk ? "ame_kernel.dll v7.0 ABI verified (ALLS + Cake + PULSE)." : "ame_kernel.dll missing or outdated."
-            });
-
-            // 3) Parallel non-blocking TCP reachability probe (Server + AimeDB)
-            bool offlineMode=await ProbeServicesAsync(cfg.Network,dto);
-            int srvPort=cfg.Network.UseHttps ? 443 : 80;
-
-            bool netOk = dto.ServerRttMs >= 0;
-            dto.Checks.Add(new ConciergeCheckItemDto
-            {
-                Id = "network",
-                Status = offlineMode || netOk ? "ok" : "warn",
-                Title = "ALL.Net & AimeDB",
-                Detail = offlineMode
-                    ? "Offline mode: no server contact, guest play only."
-                    : netOk
-                    ? $"{cfg.Network.Server}:{srvPort} ({dto.ServerRttMs}ms) · {cfg.Network.AimeDb}:22345 ({(dto.AimeRttMs >= 0 ? dto.AimeRttMs + "ms" : "unreachable: card login will fail")})"
-                    : $"{cfg.Network.Server}:{srvPort} unreachable — guest play only until it answers (AME keeps retrying in the background)."
-            });
-
-            // 4) Audio ergonomics check
-            bool bt = topo != null && topo.AudioIsBluetooth;
-            dto.Checks.Add(new ConciergeCheckItemDto
-            {
-                Id = "audio",
-                Status = bt ? "warn" : "ok",
-                Title = "Audio Path",
-                Detail = bt
-                    ? $"Bluetooth endpoint detected ({topo.AudioDevice}) — high latency & WASAPI Exclusive may fallback."
-                    : $"{topo?.AudioDevice ?? "Default Audio"} ({(cfg.Audio.ExclusiveWasapi ? $"WASAPI Exclusive {cfg.Audio.BufferMs}ms" : "Shared")})"
-            });
-
-            // 5) Display & orphan guard check
-            int orphans = CountProcesses("Sinmai") + CountProcesses("ame_watchdog");
-            if (orphans > 0)
-            {
-                dto.Checks.Add(new ConciergeCheckItemDto
-                {
-                    Id = "process",
-                    Status = "warn",
-                    Title = "Process Hygiene",
-                    Detail = $"{orphans} existing Sinmai/watchdog process(es) active."
-                });
-            }
-            else
-            {
-                dto.Checks.Add(new ConciergeCheckItemDto
-                {
-                    Id = "process",
-                    Status = "ok",
-                    Title = "Process Hygiene",
-                    Detail = "Clean slate (0 lingering game/watchdog processes)."
-                });
-            }
-
-            return dto;
+        /// <summary>Whether the installed kernel loads and exports what the launcher and the game call.</summary>
+        internal static bool KernelComplete()
+        {
+            string file = Path.Combine(LauncherPaths.RuntimeDir, "ame_kernel.dll");
+            IntPtr kernel = File.Exists(file) ? LoadLibraryW(file) : IntPtr.Zero;
+            return kernel != IntPtr.Zero && new[] { "Core_execute", "GetHttpEncryptHeader", "AmePulseReadEx", "AmePulseWriteLedMasked", "AmePulseStop" }
+                .All(name => GetProcAddress(kernel, name) != IntPtr.Zero);
         }
 
         /// <summary>
@@ -425,16 +327,15 @@ namespace AmeLauncher
             return $"Network: {auth} · {cards}{trouble}";
         }
 
-        // A guest-only launch never resolves or opens either configured endpoint.
-        private static async Task<bool> ProbeServicesAsync(AmeNetwork network, ConciergePreflightDto dto)
+        /// <summary>
+        /// Milliseconds to the game server and the card server, -1 where nothing answered. An offline channel
+        /// never resolves or opens either of them.
+        /// </summary>
+        internal static async Task<int[]> ReachAsync(AmeNetwork network)
         {
-            if (string.Equals(network.Mode,"offline",StringComparison.OrdinalIgnoreCase)) return true;
-            var server=ProbeTcpRttAsync(network.Server,network.UseHttps ? 443 : 80,1500);
-            var cards=ProbeTcpRttAsync(network.AimeDb,22345,1500);
-            await Task.WhenAll(server,cards).ConfigureAwait(false);
-            dto.ServerRttMs=server.Result;
-            dto.AimeRttMs=cards.Result;
-            return false;
+            if (ChannelProfiles.Offline(network)) return new[] { -1, -1 };
+            return await Task.WhenAll(ProbeTcpRttAsync(network.Server, network.UseHttps ? 443 : 80, 1500),
+                ProbeTcpRttAsync(network.AimeDb, 22345, 1500)).ConfigureAwait(false);
         }
 
         private static async Task<int> ProbeTcpRttAsync(string host, int port, int timeoutMs)
@@ -473,13 +374,24 @@ namespace AmeLauncher
             }
         }
 
-        private static int CountProcesses(string name)
+        internal static bool IsLiveProcess(Process p)
+        {
+            try { return p.Threads.Count > 0 && !p.HasExited; }
+            catch { return false; }
+        }
+
+        internal static int CountProcesses(string name)
         {
             try
             {
                 var processes = Process.GetProcessesByName(name);
-                foreach (var p in processes) p.Dispose();
-                return processes.Length;
+                int live = 0;
+                foreach (var p in processes)
+                {
+                    if (IsLiveProcess(p)) live++;
+                    p.Dispose();
+                }
+                return live;
             }
             catch { return 0; }
         }

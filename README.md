@@ -34,8 +34,8 @@ flowchart TB
         SDEZ["Sinmai.exe + Stock Assembly-CSharp.dll + AMDaemon.NET.dll<br/>原版入场资格、模式、判定窗口与分数结算"]
         RT["AmeRuntime.dll<br/>FastStartupChecks · 并行 80 路 Bundle / XML 预热 · 局内零 GC (CleanupPlan)"]
         FLOW["PageFlow & ModHost<br/>Page / Track / Session 精确生命周期 · 单源零分配判定流"]
-        NATIVE["Ame.Api + Ame.Api.Unity<br/>ngo-style · ame-hud · ame-stats · hide-perfect-fx"]
-        LEGACY["SinMod.Api LegacyAdapter<br/>partner-live2d · ngo-plates · maimai-pet"]
+        NATIVE["Ame.Api + Ame.Api.Unity<br/>ngo-style · ame-hud · ame-stats · hide-perfect-fx · maimai-pet"]
+        LEGACY["SinMod.Api LegacyAdapter<br/>partner-live2d · ngo-plates"]
     end
 
     UI --> SLOT --> INJ
@@ -76,26 +76,26 @@ flowchart TB
 
 - **只读卡槽挂载**：不向游戏原盘写入文件，不依赖 `MelonLoader` 或 `version.dll / winhttp.dll` 代理；存档、配置、日志、自制谱全部存放在启动器目录下。
 - **Singularity 竖屏显示门户**：在守护进程 `ame_watchdog.exe` 就位后将竖置显示器临时切回横屏原生扫描方向，由整数纹素着色器完成 90°/270° 旋转并走 DXGI Flip 交换链输出；支持前台余量充足时提前提交（可在设置中开关），进程退出或异常终止时自动还原桌面方向。
-- **WASAPI 独占音频（AudioExo）**：在 `IMMDevice::Activate` 虚表层接管渲染流，48 kHz PCM16 直写音频缓冲；设备失效时按原端点标识尝试恢复。
-- **AME_PULSE 外设输入线程**：支持 Maimoller（ADX HID）、SEGA IO4、9 字节串口 34 区触摸屏、Windows 多点触控极坐标 34 区映射、键盘矩阵与自定义位规则；启动器在游戏拉起前释放设备句柄。
-- **启动与逐曲存档**：跳过未配置串口/摄像头探测、重复接口初始化与多机台局域网等待，保留 80 路异步 Bundle 与并行 XML 曲库加载；单曲结算时串行提交 `UploadUserPlaylog` 与 `UpsertUserAll` 双回执。
+- **WASAPI 独占音频与谱面音频锁相（AudioExo + MusicClock）**：在 `IMMDevice::Activate` 虚表层接管 48 kHz PCM16 独占直写；启用游戏原生同步计时器将谱面时钟锁相至音乐播放进度，配合 480 Hz CRI Atom 服务线程与正解音预延迟排程（`SetPreDelayTime`），消除卡顿后音画漂移与点击音抖动。
+- **AME_PULSE 外设总线与实体读卡器**：支持 Maimoller（ADX HID）、SEGA IO4、9 字节串口 34 区触摸屏、Windows 多点触控极坐标 34 区映射与键盘矩阵；内置 Hinata（`aimeio`）实体读卡器轮询与灯光同步，同时支持 20 位 Aime 卡与 FeliCa 卡（Suica / Amusement IC，`FeliCaLookup2`）。
+- **跨渠道成绩账本与云端对账补传**：跳过未配置外设探测并以 4 路并行加速登录数据下载；内置跨渠道/离线↔在线统一最佳成绩账本（`ScoreBook`）与补传台账（`ScoreLedger`），离线或中途退出的新高在下次在线登录时自动对账补传，前端支持水鱼 / 落雪双格式 CSV 导入与导出。
 - **谱库与自制谱导入**：内置 `SinChart`（`simai / maidata → ma2`）导入 ZIP 或文件夹至隔离 `A950` 曲包，支持定数筛选、B50、列表/星图视图与节拍器。
 
 ---
 
 ## Bundled Plugins (`dist/mods`)
 
-内置 7 个插件（原生 `Ame.Api` + `SinMod.Api` 兼容层）：
+内置 7 个插件（原生 `Ame.Api` + `SinMod.Api` 兼容层，启动器前端支持真实启停）：
 
 | ID | 契约 | 说明 |
 | :--- | :--- | :--- |
 | `ngo-style` | `Ame.Api` | Windose 20 像素皮肤、开机动画、过场与选曲界面 |
 | `ame-hud` | `Ame.Api` | 局内中心准心环、实时判定偏差条与结算上屏「偏差分布」小窗 |
-| `ame-stats` | `Ame.Api` | 局内单源判定采集、双权中心（Tukey Biweight）与近 20 把本地游玩记录 |
+| `ame-stats` | `Ame.Api` | 局内单源判定采集、双权中心（Tukey Biweight）与本地游玩统计 |
 | `hide-perfect-fx` | `Ame.Api` | 隐藏 `CRITICAL / PERFECT` 大特效 |
-| `partner-live2d` | `SinMod.Api` | Cubism Core 6.0 选曲与结算页 Live2D 动态搭档 |
+| `maimai-pet` | `Ame.Api` | 原生 3.1.0 待机页体素像素桌宠叠层（`F9` 呼出 / 收起） |
+| `partner-live2d` | `SinMod.Api` | Cubism Core 多图层交叉淡化选曲/结算 Live2D 动态搭档与内存搭档注册 |
 | `ngo-plates` | `SinMod.Api` | 动态像素姓名框支持 |
-| `maimai-pet` | `SinMod.Api` | 游戏内桌宠叠层（`F9` 开关） |
 
 ---
 

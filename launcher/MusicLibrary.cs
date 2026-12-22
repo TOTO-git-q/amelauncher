@@ -22,7 +22,14 @@ namespace AmeLauncher
         internal string Source;
         internal bool Owned;
         internal int? MovieId;
-        public sealed class Difficulty { public int slot; public string level, designer, key; internal string FileName; }
+        /// <summary>The game version the song came with: its number and name in Music.xml, -1 and "" where it has none.</summary>
+        internal int Added = -1;
+        internal string AddedName = "";
+        /// <summary>A song that takes two tracks.</summary>
+        internal bool Long;
+        /// <summary>Whether any installed pack holds the movie file the song names.</summary>
+        internal bool HasMovie;
+        public sealed class Difficulty { public int slot; public string level, designer, key; internal string FileName; internal int Notes; }
     }
 
     public sealed class MusicLibrary
@@ -37,6 +44,7 @@ namespace AmeLauncher
         public bool CacheUnavailable;
         internal readonly HashSet<int> Resources = new HashSet<int>();
         internal readonly HashSet<int> ExternalResources = new HashSet<int>();
+        private readonly HashSet<int> _movies = new HashSet<int>();
         private static readonly Regex ResourceFile=new Regex(
             @"^(?:music(?<id>[0-9]{6})\.(?:acb|awb)|ui_jacket_(?<id>[0-9]{6})(?:_s)?\.(?:ab|png|jpe?g)|(?<id>[0-9]{6})\.(?:dat|mp4))$",
             RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
@@ -53,7 +61,9 @@ namespace AmeLauncher
                 foreach(string file in Directory.EnumerateFiles(dir))
                 {
                     var hit=ResourceFile.Match(Path.GetFileName(file));
-                    if (hit.Success && int.TryParse(hit.Groups["id"].Value,out int n)) Resources.Add(n);
+                    if (!hit.Success || !int.TryParse(hit.Groups["id"].Value,out int n)) continue;
+                    Resources.Add(n);
+                    if (child=="MovieData") _movies.Add(n);
                 }
             }
         }
@@ -80,7 +90,9 @@ namespace AmeLauncher
                 bpm = xml.Element("bpm")?.Value ?? "", pack = owned ? "我的谱库" : pack,
                 custom = owned || pack.Equals("A900",StringComparison.OrdinalIgnoreCase) || Field("genreName","id") == "150" ||
                     Regex.IsMatch(genre,@"自制|自製|創作|custom|fan.?made",RegexOptions.IgnoreCase) || File.Exists(Path.Combine(dir,".sinmod-import.xml")),
-                Folder = dir, Source = Directory.GetParent(dir)?.Parent?.FullName, Owned = owned
+                Folder = dir, Source = Directory.GetParent(dir)?.Parent?.FullName, Owned = owned,
+                Added = int.TryParse(Field("AddVersion","id"),out int added) ? added : -1, AddedName = Field("AddVersion"),
+                Long = xml.Element("longMusic")?.Value.Trim() is "1" or "true"
             };
             int index = -1;
             foreach (var note in xml.Element("notesData")?.Elements("Notes") ?? Enumerable.Empty<XElement>())
@@ -106,7 +118,8 @@ namespace AmeLauncher
                 }
                 song.levels.Add(new Track.Difficulty {
                     slot = index, level = whole + "." + fraction.ToString(CultureInfo.InvariantCulture),
-                    designer = note.Element("notesDesigner")?.Element("str")?.Value.Trim() ?? "", FileName = path
+                    designer = note.Element("notesDesigner")?.Element("str")?.Value.Trim() ?? "", FileName = path,
+                    Notes = Math.Max(0,(int?)note.Element("maxNotes") ?? 0)
                 });
             }
             if (song.levels.Count == 0) throw new InvalidDataException("没有可读的 .ma2 谱面");
@@ -224,6 +237,7 @@ namespace AmeLauncher
             }
             foreach(var pair in incomplete)
                 if(!byId.ContainsKey(pair.Key)) result.Issues.Add(pair.Value);
+            foreach(var song in byId.Values) song.HasMovie=song.MovieId.HasValue && result._movies.Contains(song.MovieId.Value);
             result.Songs.AddRange(byId.Values.OrderByDescending(t=>t.custom).ThenBy(t=>t.id));
             index.Publish();
             result.CacheHits=index.Hits;

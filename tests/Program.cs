@@ -17,7 +17,8 @@ namespace AmeTests
     internal static class Program
     {
         private const string RootDir = @"E:\dev\amelauncher";
-        private const string DistDir = @"E:\dev\amelauncher\dist";
+        // AME_TEST_DIST points the kernel and runtime tests at a staged build before it is installed.
+        private static readonly string DistDir = Environment.GetEnvironmentVariable("AME_TEST_DIST") ?? @"E:\dev\amelauncher\dist";
         private const string ReferenceSdez = @"D:\maimai2\Package";
 
         private static int Main()
@@ -703,7 +704,7 @@ namespace AmeTests
             Assert(cart.Valid, "Reference SDEZ cartridge should be valid: " + cart.Error);
             Assert(cart.OptionPackCount > 0, "Expected >0 option packs in SDEZ");
 
-            var cfg = ConfigStore.Load(LauncherPaths.ConfigPath);
+            var cfg = ConfigStore.LoadChecked(LauncherPaths.ConfigPath);
             Assert(!string.IsNullOrWhiteSpace(cfg.Network.Server), "Expected server in ame.json");
             Assert(cfg.Gameplay.LockCredits == 22 && !cfg.Gameplay.Freeplay, "Expected lockCredits=22 and freeplay=false");
             Assert(cfg.Timing != null, "Expected timing section in ame.json");
@@ -969,7 +970,8 @@ namespace AmeTests
                 if (Directory.Exists(failRoot)) Directory.Delete(failRoot, true);
             }
 
-            // 4) P1-4: Config round-trip fidelity for BOTH LauncherConfig and AmeRuntimeConfig!
+            // 4) P1-4: ame.json survives a save by the launcher and one by the game, keys neither knows included.
+            //    tests/ConfigContractChecks.py compares the keys and defaults of the three readers.
             string cfgPath = Path.Combine(DistDir, "logs", "_cfg_roundtrip_test.json");
             try
             {
@@ -980,15 +982,15 @@ namespace AmeTests
                     "\"pulse\":{\"keyboardMatrix\":false,\"polarTouch\":false,\"serialTouchPort\":\"COM7\",\"serialTouchBaud\":9600,\"serialLedPort\":\"COM8\",\"serialLedBaud\":115200,\"customRules\":[{\"label\":\"B1\",\"vid\":4660,\"pid\":22136,\"byteOffset\":2,\"bitMask\":4,\"invert\":true,\"targetKind\":\"btn\",\"targetBit\":0}]}}";
                 File.WriteAllText(cfgPath, seed, new UTF8Encoding(false));
 
-                // 4a) Launcher Load -> Save
-                var lCfg = ConfigStore.Load(cfgPath);
-                ConfigStore.Save(cfgPath, lCfg);
-                // 4b) Runtime Load -> Save
+                ConfigStore.Save(cfgPath, ConfigStore.LoadChecked(cfgPath));
                 AmeRuntime.AmeRuntimeConfig.Load(cfgPath);
-                Assert(AmeRuntime.AmeRuntimeConfig.Save(), "AmeRuntimeConfig.Save() failed");
+                Assert(AmeRuntime.AmeRuntimeConfig.PatchSection("pulse", new Dictionary<string, string> { ["ledSync"] = "false" }), "AmeRuntimeConfig.PatchSection failed");
+                Assert(!AmeRuntime.AmeRuntimeConfig.Current.Pulse.LedSync && AmeRuntime.AmeRuntimeConfig.Current.Pulse.SerialTouchPort == "COM7", "the running game does not see its own change");
 
-                // Verify ALL fields survived BOTH round-trips!
-                var finalCfg = ConfigStore.Load(cfgPath);
+                string saved = File.ReadAllText(cfgPath, Encoding.UTF8);
+                Assert(saved.Contains("\"serialNo\"") && saved.Contains("ACAE00"), "Config lost a key no reader knows");
+                var finalCfg = ConfigStore.LoadChecked(cfgPath);
+                Assert(!finalCfg.Pulse.LedSync, "The launcher does not see what the game saved");
                 Assert(finalCfg.Network.Mode == "offline", $"Config lost network.mode: '{finalCfg.Network.Mode}'");
                 Assert(finalCfg.Display.TargetDisplay == @"\\.\DISPLAY2", $"Config lost display.targetDisplay: '{finalCfg.Display.TargetDisplay}'");
                 Assert(finalCfg.Display.SelfHealOrient == 3 && finalCfg.Display.SelfHealW == 2160 && finalCfg.Display.SelfHealH == 3840 && finalCfg.Display.SelfHealHz == 120 && finalCfg.Display.RotateFlip180,

@@ -133,7 +133,7 @@ namespace AmeLauncher
 
         protected override void WndProc(ref Message msg)
         {
-            if (msg.Msg==0x7E) DisplayChanged(); // WM_DISPLAYCHANGE
+            if (msg.Msg==0x7E || msg.Msg==0x219) MachineChanged(); // WM_DISPLAYCHANGE, WM_DEVICECHANGE
             if (msg.Msg==0x83) { msg.Result=IntPtr.Zero; return; } // custom title bar
             if (msg.Msg==0x84 && WindowState==FormWindowState.Normal)
             {

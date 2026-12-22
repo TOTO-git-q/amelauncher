@@ -8,6 +8,7 @@ using System.Net.Cache;
 using System.Net.Security;
 using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
+using Ame.Packages;
 using HarmonyLib;
 using MAI2.Util;
 using Manager;
@@ -28,6 +29,8 @@ namespace AmeRuntime.Patches
     {
         private static readonly ResultUploads Uploads = new ResultUploads();
         private static MethodInfo _resumeUpload;
+        private static ScoreLedger _ledger;
+        private static bool _carried;
 
         internal static void Install(Harmony h)
         {
@@ -62,21 +65,29 @@ namespace AmeRuntime.Patches
             }
             catch (Exception ex) { AmeLog.Warn("[ScoreAndNetwork] net log hooks", ex); }
 
-            if (GuestOnly || !AmeRuntimeConfig.Current.Gameplay.ScoreAutoSave) return;
+            // Two switches: upload each result at once, and send bests made on other channels at login. The final
+            // settlement waits for either.
+            bool save = AmeRuntimeConfig.Current.Gameplay.ScoreAutoSave, carry = AmeRuntimeConfig.Current.Gameplay.ScoreCarryOver;
+            if (GuestOnly || !(save || carry)) return;
             try
             {
                 _resumeUpload = AccessTools.Method(typeof(StateULUserAime), "RequestUploadUserPlayLogData");
                 if (_resumeUpload == null) throw new MissingMethodException("RequestUploadUserPlayLogData");
 
                 h.Patch(AccessTools.Method(typeof(EntryProcess), "OnStart"), postfix: new HarmonyMethod(typeof(ScoreAndNetwork), nameof(OnEntryStart)));
-                h.Patch(AccessTools.Method(typeof(ResultProcess), "OnStart"), postfix: new HarmonyMethod(typeof(ScoreAndNetwork), nameof(OnResultCheckpoint)));
+                _ledger = new ScoreLedger(System.IO.Path.Combine(Boot.RootDir ?? "", "saves", "score-ledger.json"), LedgerWarning);
+                if (_ledger.Count != 0) AmeLog.Info($"[ScoreLedger] {_ledger.Count} unconfirmed best(s) on file");
+                if (save) h.Patch(AccessTools.Method(typeof(ResultProcess), "OnStart"), postfix: new HarmonyMethod(typeof(ScoreAndNetwork), nameof(OnResultCheckpoint)));
                 h.Patch(_resumeUpload, prefix: new HarmonyMethod(typeof(ScoreAndNetwork), nameof(BeforeFinalLogs)));
-                AmeLog.Info("ScoreAndNetwork (ScoreAutoSave) installed. Checkpoints: playlog + profile.");
+                h.Patch(AccessTools.Method(typeof(MusicSelectProcess), "OnStart"), postfix: new HarmonyMethod(typeof(ScoreAndNetwork), nameof(CarryOverBests)));
+                AmeLog.Info($"ScoreAndNetwork scores installed. Upload each result={save} (playlog + profile), bests from other channels={carry}; unconfirmed bests resent at login.");
             }
             catch (Exception ex) { AmeLog.Warn("[ScoreAndNetwork] Install error", ex); }
         }
 
-        private static bool GuestOnly => string.Equals(AmeRuntimeConfig.Current.Network?.Mode,
+        private static void LedgerWarning(string text, Exception ex) { if (ex == null) AmeLog.Warn(text); else AmeLog.Warn(text, ex); }
+
+        internal static bool GuestOnly => string.Equals(AmeRuntimeConfig.Current.Network?.Mode,
             "offline",StringComparison.OrdinalIgnoreCase);
 
         private static readonly FieldInfo NetIsTrueDllField   = AccessTools.Field(typeof(NetHttpClient), "isTrueDll");
@@ -219,7 +230,14 @@ namespace AmeRuntime.Patches
             catch (Exception ex) { AmeLog.Warn("[Net] online check read failed", ex); }
         }
 
-        private static void OnEntryStart() => Uploads.Reset();
+        private static void OnEntryStart()
+        {
+            Uploads.Reset();
+            _carried = false;
+        }
+
+        // The ledger key is the server the player chose in ame.json; ALL.Net may hand out a different address later.
+        internal static string ServerKey => (AmeRuntimeConfig.Current.Network?.Server ?? "").Trim().ToLowerInvariant();
 
         private static void OnResultCheckpoint()
         {
@@ -232,12 +250,21 @@ namespace AmeRuntime.Patches
                     int player = slot;
                     UserData user = Singleton<UserDataManager>.Instance.GetUserData(player);
                     if (user == null || !user.IsEntry || user.IsGuest()) continue;
+                    ulong userId = user.Detail.UserID;
+                    int level = GameManager.SelectDifficultyID[player], music = GameManager.SelectMusicID[player];
+                    if ((uint)level < (uint)user.ScoreDic.Length && user.ScoreDic[level] != null &&
+                        user.ScoreDic[level].TryGetValue(music, out UserScore best))
+                        _ledger.Record(ServerKey, userId, ScoreKeeper.Of(best, level));
                     Uploads.Enqueue(player, track, (snapshot, complete) =>
                     {
                         // Freeze both packets on the result screen. A late network callback
                         // must not export a different track or run rating work during play.
                         var token = Singleton<OperationManager>.Instance.GetAccessToken(player);
-                        Action<int> accepted = code => complete(code == 1);
+                        Action<int> accepted = code =>
+                        {
+                            if (snapshot && code == 1) _ledger.Accepted(ServerKey, userId, music, level);
+                            complete(code == 1);
+                        };
                         Action<PacketStatus> failed = status => complete(false);
                         Packet packet;
                         if (snapshot)
@@ -253,6 +280,54 @@ namespace AmeRuntime.Patches
             catch (Exception ex) { AmeLog.Warn("[ScoreAutoSave] Checkpoint error", ex); }
             finally { Uploads.Pump(); }
         }
+
+        // Once per login, on the first music select: recorded bests the downloaded profile does not show are merged
+        // into it by the result screen's own rules, then sent as one profile upload.
+        private static void CarryOverBests()
+        {
+            if (_carried) return;
+            _carried = true;
+            try
+            {
+                for (int player = 0; player < 2; player++)
+                {
+                    UserData user = Singleton<UserDataManager>.Instance.GetUserData(player);
+                    if (user == null || !user.IsEntry || user.IsGuest()) continue;
+                    ulong userId = user.Detail.UserID;
+                    ScoreKeeper.Owe(player, user, _ledger);
+                    var owed = _ledger.Of(ServerKey, userId);
+                    if (owed.Count == 0) continue;
+                    var missing = owed.FindAll(row => ScoreKeeper.Lacks(user, row.Score));
+                    var resend = _ledger.Settle(owed.FindAll(row => !missing.Contains(row)), missing);
+                    AmeLog.Info($"[ScoreLedger] player={player}: server shows {owed.Count - missing.Count}/{owed.Count} recorded best(s), resending {resend.Count}" +
+                                (missing.Count == resend.Count ? "" : $", {missing.Count - resend.Count} refused before"));
+                    foreach (var row in resend)
+                    {
+                        ScoreKeeper.Raise(user, row.Score, out var before);
+                        AmeLog.Info($"[ScoreLedger] music={row.Score.Music} level={row.Score.Level} {Describe(before)} -> {Describe(row.Score)} (recorded {row.Score.At}, sent before {row.Sends})");
+                    }
+                    if (resend.Count == 0) continue;
+                    int slot = player;
+                    Uploads.EnqueueProfile($"[ScoreLedger] player={slot} carried={resend.Count} kind=profile",
+                        $"补传 {resend.Count} 首新高中…", $"已补传 {resend.Count} 首新高", complete =>
+                    {
+                        var token = Singleton<OperationManager>.Instance.GetAccessToken(slot);
+                        RefreshSnapshot(user);
+                        var packet = new PacketUpsertUserAll(slot, user, token, code =>
+                        {
+                            if (code == 1) _ledger.Sent(resend);
+                            complete(code == 1);
+                        }, status => complete(false));
+                        return () => PacketHelper.StartPacket(packet);
+                    });
+                }
+            }
+            catch (Exception ex) { AmeLog.Warn("[ScoreLedger] carry-over failed", ex); }
+            finally { Uploads.Pump(); }
+        }
+
+        private static string Describe(ChartScore s) =>
+            s == null ? "no record" : $"{s.Achievement / 10000.0:0.0000}% dx={s.Dx} combo={s.Combo} sync={s.Sync}";
 
         private static bool BeforeFinalLogs(StateULUserAime __instance, int ____index, ref int ____trackNo)
         {
