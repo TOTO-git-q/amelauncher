@@ -141,3 +141,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 详细架构边界与诊断指令请参阅 [ENGINE.md](ENGINE.md) 与 [OPERATIONS.md](OPERATIONS.md)。
+
+## License / 许可证
+
+Original project-owned source code and associated documentation: [MIT License](LICENSE). Third-party material is excluded; see [license scope](LICENSE-SCOPE.md) and the existing attribution notices.
