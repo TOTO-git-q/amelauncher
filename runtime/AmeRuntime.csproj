@@ -14,6 +14,7 @@
   <ItemGroup>
     <!-- Only assemblies the game's own Sinmai_Data\Managed or dist\runtime provide: no System.Runtime.Serialization, no WinForms. -->
     <Compile Include="..\shared\*.cs" Link="Packages\%(Filename)%(Extension)" />
+    <EmbeddedResource Include="art\*.png" LogicalName="%(Filename)%(Extension)" />
     <ProjectReference Include="..\api\Ame.Api.csproj" />
     <ProjectReference Include="..\api-unity\Ame.Api.Unity.csproj" />
     <Reference Include="0Harmony">
@@ -82,7 +83,7 @@
       <Private>false</Private>
     </Reference>
     <Reference Include="UnityEngine.ParticleSystemModule">
-      <HintPath>D:\maimai2\Package\Sinmai_Data\Managed\UnityEngine.ParticleSystemModule.dll</HintPath>
+      <HintPath>..\refs\unity\UnityEngine.ParticleSystemModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="Unity.TextMeshPro">

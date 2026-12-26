@@ -47,6 +47,7 @@ namespace AmeRuntime
     public sealed class AmeAimeConfig
     {
         [JsonKey("activeCard")] public string ActiveCard { get; set; }
+        [JsonKey("secondCard")] public string SecondCard { get; set; } = "";
         [JsonKey("cards")]      public AmeCardConfig[] Cards { get; set; }
         // A real card reader's segatools aimeio DLL, in the game folder unless rooted; "" = none (CardReader).
         [JsonKey("readerDll")]  public string ReaderDll { get; set; } = "hinata.dll";
@@ -58,6 +59,11 @@ namespace AmeRuntime
         [JsonKey("width")]          public int Width { get; set; } = 1080;
         [JsonKey("height")]         public int Height { get; set; } = 1920;
         [JsonKey("singlePlayer")]   public bool SinglePlayer { get; set; } = true;
+        // Two players on one cabinet, who may part on the song select page and play on independently (DualSide).
+        // Needs the two-cabinet picture, so it overrides singlePlayer.
+        [JsonKey("dualSide")]       public bool DualSide { get; set; }
+        [JsonKey("secondMonitorIndex")] public int SecondMonitorIndex { get; set; }
+        [JsonKey("secondDisplay")]  public string SecondDisplay { get; set; } = "";
         [JsonKey("singularity")]    public bool Singularity { get; set; } = true;
         [JsonKey("exoskeletonV6")]  public bool ExoskeletonV6 { get; set; } = true;
         [JsonKey("targetDisplay")]  public string TargetDisplay { get; set; } = "";

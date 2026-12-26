@@ -388,6 +388,95 @@ static int inputChecks() {
     return 0;
 }
 
+static bool playerHas(UINT player,UINT button,UINT touch) {
+    UINT64 end=GetTickCount64()+1000;
+    do {
+        AmePulseInput in={};
+        if (AmePulseReadPlayer(player,&in,sizeof(in),0) && in.btn_mask==button && in.touch_mask==touch) return true;
+        Sleep(1);
+    } while (GetTickCount64()<end);
+    return false;
+}
+
+// Two controllers, two players: seats, then real reads on two pipes.
+static int seatChecks() {
+    using NewPipe=HANDLE(WINAPI*)(LPCWSTR,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,void*);
+    auto createPipe=(NewPipe)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"CreateNamedPipeW");
+    REQUIRE(createPipe);
+    const wchar_t* pads[3]={L"pad-a",L"pad-b",L"pad-c"};
+    auto online=[&](int port,const wchar_t* path) {
+        for (int k=0;k<511;k++) if (!(g_hidPorts[port].path[k]=path[k])) break;
+        g_hidPorts[port].owner.publish(AmePort::Online);
+    };
+    auto gone=[](int port) { g_hidPorts[port].owner.publish(AmePort::Empty); g_hidPorts[port].path[0]=0; };
+    // One player: every controller is player 1's, as before.
+    REQUIRE(AmePulseSeat(pads[0])==0 && AmePulseSeat(pads[1])==0);
+    AmePulseSetPlayers(2);
+    REQUIRE(AmePulseSeat(pads[0])==0); online(0,pads[0]);
+    REQUIRE(AmePulseSeat(pads[1])==1); online(1,pads[1]);
+    // Unplugged and back in either order: same seats.
+    gone(0); REQUIRE(AmePulseSeat(pads[0])==0);
+    gone(1); REQUIRE(AmePulseSeat(pads[1])==1 && AmePulseSeat(pads[0])==0);
+    // A different controller takes the seat that is free, not the occupied one.
+    online(0,pads[0]);
+    REQUIRE(AmePulseSeat(pads[2])==1);
+    gone(0);
+
+    gate=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    scanning=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    REQUIRE(AmePulseEnsureStarted());
+    REQUIRE(!WaitForSingleObjectEx(scanning,1000,FALSE));
+    HANDLE out[2]={};
+    for (int p=0;p<2;++p) {
+        char ascii[96]={}; wchar_t name[96]={};
+        wsprintfA(ascii,"\\\\.\\pipe\\ame-seat-%u-%u",GetCurrentProcessId(),p);
+        for (UINT i=0;ascii[i];++i) name[i]=ascii[i];
+        auto& slot=g_hidPorts[p];
+        slot.player=p;
+        slot.io.hDev=createPipe(name,1u|FILE_FLAG_OVERLAPPED|0x80000u,4u|2u|8u,1,0,4096,0,nullptr);
+        REQUIRE(slot.io.hDev!=(HANDLE)(intptr_t)-1);
+        out[p]=CreateFileW(name,GENERIC_WRITE,0,nullptr,OPEN_EXISTING,0,nullptr);
+        REQUIRE(out[p]!=(HANDLE)(intptr_t)-1);
+        slot.io.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        slot.io.in_len=8; slot.io.kind=1;
+        slot.owner.publish(AmePort::Online);
+    }
+    SetEvent(g_inputWake);
+    auto send=[&](int p,BYTE touch,BYTE button) {
+        BYTE report[8]={1,touch,0,0,0,0,button,0};
+        DWORD sent=0;
+        return WriteFile(out[p],report,8,&sent,nullptr) && sent==8;
+    };
+    AmePulseInput in={};
+    // Each controller reaches its own player, also while both hold something.
+    REQUIRE(send(1,2,4) && playerHas(1,4,2) && playerHas(0,0,0));
+    REQUIRE(send(0,1,1) && playerHas(0,1,1) && playerHas(1,4,2));
+    // One player's reads never use up the other's short tap.
+    REQUIRE(send(0,0,0) && send(1,0,0));
+    REQUIRE(AmePulseReadPlayer(0,&in,sizeof(in),AME_PULSE_CONSUME_ALL) && AmePulseReadPlayer(1,&in,sizeof(in),AME_PULSE_CONSUME_ALL));
+    REQUIRE(playerHas(0,0,0) && playerHas(1,0,0));
+    REQUIRE(send(0,0,8) && send(0,0,0) && send(1,0,16) && send(1,0,0) && playerHas(0,8,0) && playerHas(1,16,0));
+    REQUIRE(AmePulseReadPlayer(1,&in,sizeof(in),AME_PULSE_CONSUME_BTN) && in.btn_mask==16);
+    REQUIRE(playerHas(1,0,0) && playerHas(0,8,0));
+    REQUIRE(AmePulseReadPlayer(0,&in,sizeof(in),AME_PULSE_CONSUME_BTN) && in.btn_mask==8);
+    // Lights: writing 2P's leaves 1P's alone.
+    AmePulseOutput a={},b={};
+    a.btn_rgb[0][0]=10; b.btn_rgb[0][0]=20;
+    REQUIRE(AmePulseWriteLedPlayer(0,&a,sizeof(a),AME_LED_MASK_ALL) && AmePulseWriteLedPlayer(1,&b,sizeof(b),AME_LED_MASK_ALL));
+    REQUIRE(g_pulseOutState[0].btn_rgb[0][0]==10 && g_pulseOutState[1].btn_rgb[0][0]==20);
+    // Pulling out 2P's controller lets go of 2P's buttons only.
+    REQUIRE(send(0,0,2) && send(1,0,32) && playerHas(0,2,0) && playerHas(1,32,0));
+    REQUIRE(AmePulseReadPlayer(0,&in,sizeof(in),AME_PULSE_CONSUME_ALL) && AmePulseReadPlayer(1,&in,sizeof(in),AME_PULSE_CONSUME_ALL));
+    CloseHandle(out[1]);
+    REQUIRE(playerHas(1,0,0) && playerHas(0,2,0));
+    CloseHandle(out[0]);
+    SetEvent(gate);
+    REQUIRE(AmePulseStop());
+    CloseHandle(gate); CloseHandle(scanning);
+    AmePulseSetPlayers(1);
+    return 0;
+}
+
 // Optional hardware test. Invalidate only our own test stream, never disable
 // a device. The real recovery path must reopen the same ID and submit zeros.
 extern "C" void WINAPI ExitProcess(UINT);
@@ -615,6 +704,7 @@ static int runChecks() {
     err=audioChecks(); if (err) return err;
     err=clientChecks(nullptr); if (err) return err;
     err=inputChecks(); if (err) return err;
+    err=seatChecks(); if (err) return err;
     err=eventChecks(); if (err) return err;
     err=gpuChecks(); if (err) return err;
     err=clockChecks(); if (err) return err;

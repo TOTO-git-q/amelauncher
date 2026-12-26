@@ -22,7 +22,6 @@ namespace AmeRuntime.Patches
     // stepped out at once. Judgement and drawing both read the score clock, so both follow what is heard.
     internal static class MusicClock
     {
-        private const int MusicPlayer = 2;          // SoundManager.PlayerID.Music
         private const int Windows = 900;            // one-second windows, 15 minutes
         private const int MaxStalls = 32;
         private const int Recent = 15;              // frames in the median that steers the hold
@@ -31,16 +30,19 @@ namespace AmeRuntime.Patches
         private static readonly double Ms = 1000.0 / Stopwatch.Frequency;
 
         private static FieldInfo _players, _lastPlayBack, _isPlaying, _startGap, _curMsec;
-        private static CriAtomExPlayback _playback;
-        private static bool _armed, _started, _canHold, _songHold, _holding;
-        private static long _armQpc, _firstQpc, _lastQpc;
-        private static double _startLagMs, _firstOffset, _target, _natural, _slewed;
-        private static int _frames, _stalls, _lastWindow, _steps, _recentCount;
-        private static string _holdNote;
-        private static readonly double[] RecentOffsets = new double[Recent], Scratch = new double[Recent];
-        private static readonly float[] Low = new float[Windows], High = new float[Windows], SyncSum = new float[Windows];
-        private static readonly int[] Count = new int[Windows], SyncCount = new int[Windows];
-        private static readonly float[] StallAt = new float[MaxStalls], StallMs = new float[MaxStalls];
+        private static bool _canHold;
+        private static readonly double[] Scratch = new double[Recent];
+        // one song's worth
+        [PerSide] private static CriAtomExPlayback _playback;
+        [PerSide] private static bool _armed, _started, _songHold, _holding;
+        [PerSide] private static long _armQpc, _firstQpc, _lastQpc;
+        [PerSide] private static double _startLagMs, _firstOffset, _target, _natural, _slewed;
+        [PerSide] private static int _frames, _stalls, _lastWindow, _steps, _recentCount;
+        [PerSide] private static string _holdNote;
+        [PerSide] private static double[] RecentOffsets = new double[Recent];
+        [PerSide] private static float[] Low = new float[Windows], High = new float[Windows], SyncSum = new float[Windows];
+        [PerSide] private static int[] Count = new int[Windows], SyncCount = new int[Windows];
+        [PerSide] private static float[] StallAt = new float[MaxStalls], StallMs = new float[MaxStalls];
         private static MusicStartStore _store;
 
         internal static void Install(Harmony h)
@@ -74,7 +76,8 @@ namespace AmeRuntime.Patches
         {
             try
             {
-                AccessTools.Method(__0.GetType(), "AddUseSyncTimerPlayerID").Invoke(__0, new object[] { MusicPlayer });
+                foreach (int voice in SideSound.MusicVoices)
+                    AccessTools.Method(__0.GetType(), "AddUseSyncTimerPlayerID").Invoke(__0, new object[] { voice });
                 _canHold = true;
                 AmeLog.Info("[Music] music player created with CRI's audio-synced timer");
             }
@@ -101,7 +104,8 @@ namespace AmeRuntime.Patches
             {
                 if (_isPlaying != null && !(bool)_isPlaying.GetValue(null)) return;
                 var players = _players.GetValue(Singleton<SoundCtrl>.Instance) as IDictionary;
-                object player = players != null && players.Contains(MusicPlayer) ? players[MusicPlayer] : null;
+                int voice = SideSound.MusicVoice;
+                object player = players != null && players.Contains(voice) ? players[voice] : null;
                 if (player == null) return;
                 _playback = (CriAtomExPlayback)_lastPlayBack.GetValue(player);
                 _armQpc = Stopwatch.GetTimestamp();

@@ -135,6 +135,7 @@ namespace AmeRuntime
             failed += Install("LoginDownloads", () => Patches.LoginDownloads.Install(CoreHarmony));
             failed += Install("CardReader", () => Patches.CardReader.Install());
             failed += Install("ChartDecimal", () => Patches.ChartDecimal.Install(CoreHarmony));
+            failed += Install("DualSide", () => Patches.DualSide.Install(CoreHarmony));
             failed += Install("AmePulseBridge", () => Patches.AmePulseBridge.Install(CoreHarmony));
             failed += Install("ModHost", () => ModHost.AmePluginHost.Initialize(CoreHarmony, _modsDir, _assetsDir));
             failed += Install("Selection", () => Patches.SelectionNavigation.Install(CoreHarmony));

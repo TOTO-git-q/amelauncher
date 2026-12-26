@@ -58,6 +58,8 @@ namespace AmeRuntime.Patches
         private static extern int GetClassNameW(IntPtr hWnd, StringBuilder name, int max);
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
 
         private struct MonitorDesc { public string Device; public RECT Bounds; }
 
@@ -127,10 +129,39 @@ namespace AmeRuntime.Patches
             try
             {
                 var disp = AmeRuntimeConfig.Current.Display;
+                bool dualScreen = disp.DualSide && ExoskeletonLink.TryQuery(out var exo) && exo.IsDualScreen;
+                bool dualOffscreen = disp.DualSide && disp.MonitorIndex <= 0 && string.IsNullOrEmpty(disp.TargetDisplay) &&
+                    string.Equals(disp.SecondDisplay, "offscreen", StringComparison.OrdinalIgnoreCase);
+                if (dualOffscreen)
+                {
+                    IntPtr oh = FindGameWindow();
+                    if (oh == IntPtr.Zero) return;
+                    if (firstTime)
+                    {
+                        SetWindowPos(oh, IntPtr.Zero, -4200, 40, 0, 0, 0x0001 /* NOSIZE */ | 0x0010 /* NOACTIVATE */ | 0x0004 /* NOZORDER */);
+                        return;
+                    }
+                    ExoskeletonLink.LockDualCanvas(true);
+                    SetWindowPos(oh, IntPtr.Zero, -4200, 40, 1080, 1920, 0x0010 /* NOACTIVATE */ | 0x0004 /* NOZORDER */);
+                    return;
+                }
                 MonitorDesc target; string note;
                 if (!TargetMonitor(disp, out target, out note)) return;
-                // Never fight the portal while its worker changes desktop orientation.
-                if (disp.Singularity && disp.Height > disp.Width &&
+                // In DualScreen mode, let frame 1 finish Unity's 9:8 Screen.SetResolution before locking the shadow canvas and fitting Monitor 1!
+                if (dualScreen)
+                {
+                    IntPtr dh = FindGameWindow();
+                    if (dh == IntPtr.Zero) return;
+                    if (firstTime)
+                    {
+                        SetWindowPos(dh, IntPtr.Zero, target.Bounds.Left, target.Bounds.Top, 0, 0, 0x0001 /* NOSIZE */ | 0x0010 /* NOACTIVATE */ | 0x0004 /* NOZORDER */);
+                        return;
+                    }
+                    ExoskeletonLink.LockDualCanvas(true);
+                }
+                // Never fight the portal while its worker changes desktop orientation. The launcher only asks for it on
+                // a portrait monitor; with two screens Width x Height is the 9:8 canvas, not that monitor.
+                if (disp.Singularity && (dualScreen || disp.Height > disp.Width) &&
                     target.Bounds.Right-target.Bounds.Left > target.Bounds.Bottom-target.Bounds.Top) return;
                 IntPtr hwnd = FindGameWindow();
                 if (hwnd == IntPtr.Zero)
@@ -195,15 +226,52 @@ namespace AmeRuntime.Patches
                 Application.runInBackground = true;
 
                 var disp = AmeRuntimeConfig.Current.Display;
+                bool dualScreen = disp.DualSide && ExoskeletonLink.TryQuery(out var exo) && exo.IsDualScreen;
                 int w = disp.Width > 0 ? disp.Width : 1080;
                 int h = disp.Height > 0 ? disp.Height : 1920;
+                if (dualScreen)
+                {
+                    ExoskeletonLink.LockDualCanvas(false);
+                    // Pick the largest 9:8 (2 x 9:16 cabinets) render canvas that fits within Monitor 1 so Unity never clamps either axis.
+                    int hostW = 2160, hostH = 1920;
+                    if (TargetMonitor(disp, out var mon1, out _))
+                    {
+                        hostW = Math.Max(720, mon1.Bounds.Right - mon1.Bounds.Left);
+                        hostH = Math.Max(640, mon1.Bounds.Bottom - mon1.Bounds.Top);
+                    }
+                    else
+                    {
+                        IntPtr hw = FindGameWindow();
+                        IntPtr hm = hw != IntPtr.Zero ? MonitorFromWindow(hw, 2u) : IntPtr.Zero;
+                        if (hm != IntPtr.Zero)
+                        {
+                            var mi = new MONITORINFOEX { cbSize = Marshal.SizeOf(typeof(MONITORINFOEX)) };
+                            if (GetMonitorInfoW(hm, ref mi))
+                            {
+                                hostW = Math.Max(720, mi.rcWork.Right - mi.rcWork.Left);
+                                hostH = Math.Max(640, mi.rcWork.Bottom - mi.rcWork.Top);
+                            }
+                        }
+                    }
+                    int maxW = Math.Min(2160, hostW), maxH = Math.Min(1920, hostH);
+                    if ((long)maxW * 8 <= (long)maxH * 9)
+                    {
+                        w = (maxW / 2) * 2;
+                        h = ((w * 8 + 4) / 9) & ~1;
+                    }
+                    else
+                    {
+                        h = maxH & ~1;
+                        w = 2 * ((h * 9 + 8) / 16);
+                    }
+                }
 
                 // Unity re-centers its window whenever it applies a resolution, so only ask when it differs
                 if (Screen.width != w || Screen.height != h || Screen.fullScreen) Screen.SetResolution(w, h, false);
                 PlaceGameWindow(true);
                 // With Singularity on, the kernel's portal takes the presentation over once it sees the window on a
                 // portrait-rotated monitor; Unity itself only renders at the logical size.
-                AmeLog.Info($"[Display] GPU={SystemInfo.graphicsDeviceName} API={SystemInfo.graphicsDeviceType} target={disp.TargetDisplay} render={w}x{h} portalRequested={disp.Singularity} vSyncCount={QualitySettings.vSyncCount}");
+                AmeLog.Info($"[Display] GPU={SystemInfo.graphicsDeviceName} API={SystemInfo.graphicsDeviceType} target={disp.TargetDisplay} second={disp.SecondDisplay} dualScreen={dualScreen} render={w}x{h} portalRequested={disp.Singularity} vSyncCount={QualitySettings.vSyncCount}");
             }
             catch (Exception ex) { AmeLog.Warn("[DisplayAndTiming] ConfigureDisplay error", ex); }
         }

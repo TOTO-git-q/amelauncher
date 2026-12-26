@@ -92,6 +92,8 @@ namespace AmeHud
         {
             try
             {
+                var ud = Singleton<UserDataManager>.Instance?.GetUserData(monIndex);
+                if (ud != null && !ud.IsEntry) return;
                 NativeFastLate.Apply();
                 if (JudgeField.TryGetCentre(__instance, gameMode, out var centre, out var outline))
                 {

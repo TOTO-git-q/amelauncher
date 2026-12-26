@@ -86,6 +86,7 @@ namespace AmeLauncher
         public ExtensionDataObject ExtensionData { get; set; }
         [OnDeserializing] private void Begin(StreamingContext _) => ConfigDefaults.Fill(this);
         [DataMember(Name = "activeCard")] public string ActiveCard { get; set; } = "Main";
+        [DataMember(Name = "secondCard", EmitDefaultValue = false)] public string SecondCard { get; set; } = "";
         [DataMember(Name = "cards")]      public List<AmeCard> Cards { get; set; } = new List<AmeCard>();
         [DataMember(Name = "readerDll")]  public string ReaderDll { get; set; } = "hinata.dll";
     }
@@ -99,6 +100,9 @@ namespace AmeLauncher
         [DataMember(Name = "width")]          public int Width { get; set; } = 1080;
         [DataMember(Name = "height")]         public int Height { get; set; } = 1920;
         [DataMember(Name = "singlePlayer")]   public bool SinglePlayer { get; set; } = true;
+        [DataMember(Name = "dualSide", EmitDefaultValue = false)] public bool DualSide { get; set; }
+        [DataMember(Name = "secondMonitorIndex", EmitDefaultValue = false)] public int SecondMonitorIndex { get; set; }
+        [DataMember(Name = "secondDisplay", EmitDefaultValue = false)] public string SecondDisplay { get; set; } = "";
         [DataMember(Name = "singularity")]    public bool Singularity { get; set; } = true;
         [DataMember(Name = "singularityQueueAhead", EmitDefaultValue = false)] public bool? SingularityQueueAhead { get; set; }
         [DataMember(Name = "singularityTearing", EmitDefaultValue = false)] public bool? SingularityTearing { get; set; }

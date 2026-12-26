@@ -92,6 +92,19 @@ struct AmePulseDeviceInfo {
     char     path[256];
 };
 
+// Cross-process external injection slot
+struct AmePulseExt {
+    uint64_t touch_mask;
+    uint32_t btn_mask;
+    uint32_t seq;
+    uint64_t heartbeat_ms;
+    char     aime_card[24];
+    uint32_t aime_seq;
+    uint32_t pid;
+    uint32_t reserved[2];
+};
+static_assert(sizeof(AmePulseExt) == 64, "AmePulseExt must be 64 bytes");
+
 // Shared Memory Page (Local\AmePulse_v1, 4096 bytes)
 struct AmePulseShm {
     uint32_t       magic;
@@ -103,15 +116,7 @@ struct AmePulseShm {
     AmePulseInput  live_in;       // offset 64  (64 B)
     AmePulseOutput live_out;      // offset 128 (64 B)
 
-    // Cross-process external injection slot (offset 192, 64 B)
-    uint64_t       ext_touch_mask;
-    uint32_t       ext_btn_mask;
-    uint32_t       ext_seq;
-    uint64_t       ext_heartbeat_ms;
-    char           ext_aime_card[24];
-    uint32_t       ext_aime_seq;
-    uint32_t       ext_pid;
-    uint32_t       ext_reserved[2];
+    AmePulseExt    ext;           // offset 192 (64 B)
 
     // Live raw HID sniffer slot (offset 256, 80 B)
     uint16_t       raw_vid;
@@ -121,7 +126,14 @@ struct AmePulseShm {
     uint32_t       raw_len;
     uint32_t       raw_seq;
     uint8_t        raw_bytes[64];
+
+    // Player 2 of a two-sided cabinet: the same three slots again.
+    uint8_t        pad_raw[48];
+    AmePulseInput  live_in2;      // offset 384
+    AmePulseOutput live_out2;     // offset 448
+    AmePulseExt    ext2;          // offset 512
 };
+static_assert(sizeof(AmePulseShm) == 576, "AmePulseShm slots moved");
 #pragma pack(pop)
 
 // ============================================================================
@@ -494,8 +506,19 @@ static AmePulsePorts g_pulsePorts={{},{},115200,115200};
 static bool             g_pulseKeyboardEnabled = true;
 static bool             g_pulsePolarEnabled = true;
 
-static AmeInputEdges<uint64_t> g_touchEdges = {};
-static AmeInputEdges<uint32_t> g_buttonEdges = {};
+// 1: every device plays for player 1. 2 (display.dualSide): each player has a controller, see AmePulseSeat.
+static constexpr int    AME_PLAYERS = 2;
+static volatile LONG    g_pulsePlayers = 1;
+
+static AmeInputEdges<uint64_t> g_touchEdges[AME_PLAYERS] = {};
+static AmeInputEdges<uint32_t> g_buttonEdges[AME_PLAYERS] = {};
+static volatile uint64_t g_portalPolarTouch[AME_PLAYERS] = {};
+
+static inline void AmePulseSetPortalTouch(int player, uint64_t mask) {
+    if (player >= 0 && player < AME_PLAYERS) {
+        __atomic_store_n(&g_portalPolarTouch[player], mask, __ATOMIC_RELEASE);
+    }
+}
 static uint32_t         g_pulseActiveBuses = 0;
 static uint64_t         g_pulseLastEdgeQpc = 0;
 static uint32_t         g_pulseSeq = 0;
@@ -503,7 +526,7 @@ static uint32_t         g_pulseSeq = 0;
 static int64_t g_lastHidCounter=0; // one writer, the HID reader
 static volatile UINT32 g_hidReports = 0, g_hidGap8 = 0, g_hidGap16 = 0, g_hidSlowScan = 0;
 
-static AmePulseOutput   g_pulseOutState = {};
+static AmePulseOutput   g_pulseOutState[AME_PLAYERS] = {};
 // The service owns handles, device discovery and every write. The input
 // thread can borrow an Online slot until it publishes Detached. Only the
 // service can then cancel pending IO and recycle that slot's buffers.
@@ -516,6 +539,7 @@ struct AmePort {
 };
 struct AmeHidPort {
     AmePort owner;
+    int player;
     wchar_t path[512];
     AmePulseHidSlot io;
 };
@@ -621,6 +645,21 @@ static bool AmePulseHidOnline(const wchar_t* path) {
     return found;
 }
 
+// Whose controller this is. A controller keeps its player through a replug; a new one takes the first seat
+// nobody is sitting on. Service thread only.
+static int AmePulseSeat(const wchar_t* path) {
+    static wchar_t s_seats[AME_PLAYERS][512] = {};
+    const int players = (int)__atomic_load_n(&g_pulsePlayers, __ATOMIC_ACQUIRE);
+    if (players < 2) return 0;
+    for (int p = 0; p < players; p++) if (AmeSameHidPath(s_seats[p], path)) return p;
+    for (int p = 0; p < players; p++) {
+        if (s_seats[p][0] && AmePulseHidOnline(s_seats[p])) continue;
+        for (int k = 0; k < 511; k++) if (!(s_seats[p][k] = path[k])) break;
+        return p;
+    }
+    return 0;
+}
+
 static void AmePulseCloseHidSlot(AmePulseHidSlot& s) {
     if (s.hDev && s.hDev != (HANDLE)(intptr_t)-1) {
         CancelIoEx(s.hDev, nullptr);
@@ -722,6 +761,7 @@ static void AmePulseScanAndOpenHids() {
         slot.out_len = slot.hTxEvent ? caps.OutputReportByteLength : 0;
         slot.kind = kind;
         slot.lastReportId = 1;
+        port->player = AmePulseSeat(detail->DevicePath);
         EnterCriticalSection(&g_pulseCs);
         for (int k=0; k<511; ++k) {
             if (!(port->path[k] = detail->DevicePath[k])) break;
@@ -780,7 +820,7 @@ static bool AmePulsePollSerialTouch(uint64_t& pressedTouch) {
             if (g_pulseSerialRxLen == 9) {
                 uint64_t t = 0;
                 if (AmePulseDecodeSerialTouchImpl(g_pulseSerialRxRing, 9, &t)) {
-                    pressedTouch |= g_touchEdges.rising(g_pulseSerialTouchMask, t);
+                    pressedTouch |= g_touchEdges[0].rising(g_pulseSerialTouchMask, t);
                     g_pulseSerialTouchMask = t;
                 }
                 g_pulseSerialRxLen = 0;
@@ -844,8 +884,8 @@ static void AmePulseHidProcessPacket(AmePulseHidSlot& s, DWORD pktLen, uint64_t&
             (s.touchMask & ~beforeTouch ? 4u:0u) | (beforeTouch & ~s.touchMask ? 8u:0u));
     if (beforeTouch!=s.touchMask && !s.touchChangedAt) s.touchChangedAt=now;
     if (beforeBtn!=s.btnMask && !s.buttonChangedAt) s.buttonChangedAt=now;
-    pressedTouch |= g_touchEdges.rising(beforeTouch, s.touchMask);
-    pressedBtn   |= g_buttonEdges.rising(beforeBtn, s.btnMask);
+    pressedTouch |= g_touchEdges[0].rising(beforeTouch, s.touchMask);
+    pressedBtn   |= g_buttonEdges[0].rising(beforeBtn, s.btnMask);
 }
 
 // Reads every report already queued on the slot and leaves exactly one read pending.
@@ -875,7 +915,7 @@ static bool AmePulseHidDrain(AmePulseHidSlot& s, uint64_t& pressedTouch, uint32_
     return true;
 }
 
-static bool AmePulseFlushLedsToHardware(const AmePulseOutput& out) {
+static bool AmePulseFlushLedsToHardware(const AmePulseOutput (&outs)[AME_PLAYERS]) {
     bool complete = true;
     // 1) Maimoller ADX: [reportId][8x RGB][circle][body][side][billboard RGB][indicators], zero-padded to
     //    the interface's 64-byte output report, sent on the interrupt OUT pipe (WriteFile) exactly like
@@ -885,6 +925,7 @@ static bool AmePulseFlushLedsToHardware(const AmePulseOutput& out) {
         if (!port.owner.online()) continue;
         AmePulseHidSlot& s=port.io;
         if (s.kind != 1 || s.out_len < 32 || !s.hTxEvent) continue;
+        const AmePulseOutput& out = outs[port.player];
 
         uint8_t pkt[128] = {};
         uint32_t outLen = s.out_len > sizeof(pkt) ? (uint32_t)sizeof(pkt) : (uint32_t)s.out_len;
@@ -923,7 +964,7 @@ static bool AmePulseFlushLedsToHardware(const AmePulseOutput& out) {
     // 2) BD15070-4 Serial LED board
     if (g_pulseSerialLedH != (HANDLE)(intptr_t)-1) {
         uint8_t frame[96];
-        int flen = AmePulseBuildBd15070Frame(out, frame, sizeof(frame));
+        int flen = AmePulseBuildBd15070Frame(outs[0], frame, sizeof(frame));
         if (flen > 0) {
             DWORD wr = 0;
             if (!WriteFile(g_pulseSerialLedH, frame, (DWORD)flen, &wr, nullptr) || wr!=(DWORD)flen) {
@@ -945,8 +986,15 @@ static bool AmePulseIsOurProcessForeground() {
     return fgPid == GetCurrentProcessId();
 }
 
-static uint32_t AmePulseReadRawKeyboard() {
+static uint32_t AmePulseReadRawKeyboard(int player) {
     if (!AmePulseIsOurProcessForeground()) return 0;
+    if (player == 1) {
+        // The number pad is player 2's ring, as in the stock key table: 8 9 6 3 2 1 4 7, * = SELECT; + = card
+        static constexpr int kPad[9] = { 0x68, 0x69, 0x66, 0x63, 0x62, 0x61, 0x64, 0x67, 0x6A };
+        uint32_t pad = (GetAsyncKeyState(0x6B) & 0x8000) ? AME_BTN_AIME_SCAN : 0u;
+        for (int i = 0; i < 9; i++) if (GetAsyncKeyState(kPad[i]) & 0x8000) pad |= (1u << i);
+        return pad;
+    }
     // Direct VK codes: W,E,D,C,X,Z,A,Q -> BTN1..8; 1=TEST, 2=SERVICE, 3=SELECT, 5=COIN, Return=AIME
     // ('3' = SELECT matches stock SDEZ Alpha3; '5' = COIN avoids '3' collision!)
     static constexpr int kKeys[13] = {
@@ -967,8 +1015,8 @@ static DWORD WINAPI AmePulseInputThread(void*) {
         HANDLE wait[1+AME_MAX_HID_DEVS] = {g_inputWake};
         DWORD count=1;
         bool retry=false, unplug=false;
-        uint64_t touch=0, pressedTouch=0;
-        uint32_t buttons=0, pressedBtn=0, buses=0;
+        uint64_t touch[AME_PLAYERS]={}, pressedTouch[AME_PLAYERS]={};
+        uint32_t buttons[AME_PLAYERS]={}, pressedBtn[AME_PLAYERS]={}, buses=0;
         AmeEdgeTime touchAt={}, buttonAt={};
         for (auto& port : g_hidPorts) {
             if (!port.owner.online()) continue;
@@ -987,10 +1035,12 @@ static DWORD WINAPI AmePulseInputThread(void*) {
             if (s.readPending) wait[count++]=s.hEvent;
             else retry=true; // hit the burst bound before posting the next read
             buses |= s.kind==1 ? AME_BUS_HID_ADX : (s.kind==2 ? AME_BUS_HID_IO4 : AME_BUS_HID_CUSTOM);
-            touch |= s.touchMask;
-            buttons |= s.btnMask;
-            pressedTouch |= risenTouch;
-            pressedBtn |= risenBtn;
+            const int player=port.player;
+            touch[player] |= s.touchMask;
+            buttons[player] |= s.btnMask;
+            pressedTouch[player] |= risenTouch;
+            pressedBtn[player] |= risenBtn;
+            if (player) continue;   // the latency report follows player 1
             touchAt.observe(s.touchChangedAt);
             buttonAt.observe(s.buttonChangedAt);
         }
@@ -1002,8 +1052,8 @@ static DWORD WINAPI AmePulseInputThread(void*) {
             uint64_t risen=0;
             if (AmePulsePollSerialTouch(risen)) {
                 buses |= AME_BUS_SERIAL_TOUCH;
-                touch |= g_pulseSerialTouchMask;
-                pressedTouch |= risen;
+                touch[0] |= g_pulseSerialTouchMask;
+                pressedTouch[0] |= risen;
             } else {
                 g_pulseSerialTouchMask=0;
                 g_pulseSerialRxLen=0;
@@ -1017,13 +1067,18 @@ static DWORD WINAPI AmePulseInputThread(void*) {
         if (g_pulsePolarEnabled) buses |= AME_BUS_POLAR_TOUCH;
         if (unplug) {
             // Never replay a pending press from a device that has gone away.
-            g_touchEdges.pending &= touch|pressedTouch;
-            g_buttonEdges.pending &= buttons|pressedBtn;
-            if (!g_touchEdges.pending) g_touchTime.pending=0;
-            if (!g_buttonEdges.pending) g_buttonTime.pending=0;
+            for (int p=0; p<AME_PLAYERS; ++p) {
+                g_touchEdges[p].pending &= touch[p]|pressedTouch[p];
+                g_buttonEdges[p].pending &= buttons[p]|pressedBtn[p];
+            }
+            if (!g_touchEdges[0].pending) g_touchTime.pending=0;
+            if (!g_buttonEdges[0].pending) g_buttonTime.pending=0;
         }
-        const bool t=g_touchEdges.commit(touch,pressedTouch);
-        const bool b=g_buttonEdges.commit(buttons,pressedBtn);
+        bool t=false, b=false;
+        for (int p=0; p<AME_PLAYERS; ++p) {
+            t |= g_touchEdges[p].commit(touch[p],pressedTouch[p]);
+            b |= g_buttonEdges[p].commit(buttons[p],pressedBtn[p]);
+        }
         g_pulseActiveBuses=buses;
         if (t || b) {
             g_pulseLastEdgeQpc=(uint64_t)AmeNowQpc();
@@ -1104,15 +1159,16 @@ static DWORD WINAPI AmePulseWorkerThread(void*) {
         }
         if (g_pulseStopReq.load()) break;
         EnterCriticalSection(&g_pulseCs);
-        const AmePulseOutput out=g_pulseOutState;
+        const AmePulseOutput out[AME_PLAYERS]={g_pulseOutState[0],g_pulseOutState[1]};
         LeaveCriticalSection(&g_pulseCs);
-        if (out.out_seq && ((sent!=out.out_seq && retryMs==4) || now>=nextLight)) {
+        const uint32_t outSeq=out[0].out_seq+out[1].out_seq;
+        if (outSeq && ((sent!=outSeq && retryMs==4) || now>=nextLight)) {
             const bool ok=AmePulseFlushLedsToHardware(out);
-            sent=out.out_seq;
+            sent=outSeq;
             nextLight=now+(ok ? 500u : retryMs);
             retryMs=ok ? 4u : (retryMs>=128u ? 128u : retryMs*2u);
         }
-        UINT64 next=(out.out_seq && nextLight<nextScan) ? nextLight : nextScan;
+        UINT64 next=(outSeq && nextLight<nextScan) ? nextLight : nextScan;
         now=GetTickCount64();
         if (now<next) WaitForSingleObjectEx(g_serviceWake,(DWORD)(next-now),FALSE);
     }
@@ -1131,9 +1187,8 @@ static DWORD WINAPI AmePulseWorkerThread(void*) {
     g_pulseSerialTouchMask=0;
     g_pulseSerialRxLen=0;
     EnterCriticalSection(&g_pulseCs);
-    g_touchEdges={}; g_buttonEdges={};
+    for (int p=0; p<AME_PLAYERS; ++p) { g_touchEdges[p]={}; g_buttonEdges[p]={}; g_pulseOutState[p]={}; }
     g_touchTime={}; g_buttonTime={};
-    g_pulseOutState={};
     g_pulseActiveBuses=0;
     g_pulseLastEdgeQpc=0;
     LeaveCriticalSection(&g_pulseCs);
@@ -1153,6 +1208,8 @@ static void AmePulseReapWorker() {
     if (g_pulseShm && g_pulseShm->host_pid==GetCurrentProcessId()) {
         g_pulseShm->live_in={};
         g_pulseShm->live_out={};
+        g_pulseShm->live_in2={};
+        g_pulseShm->live_out2={};
         g_pulseShm->host_pid=0;
     }
     __atomic_store_n(&g_pulseStarted,0,__ATOMIC_RELEASE);
@@ -1205,8 +1262,8 @@ extern "C" BOOL WINAPI AmePulseStop() {
 // Exported C ABI (ame_kernel.def)
 // ============================================================================
 
-extern "C" BOOL WINAPI AmePulseReadEx(AmePulseInput* outIn, UINT32 cbSize, UINT32 consumeFlags) {
-    if (!outIn || cbSize < sizeof(AmePulseInput)) return FALSE;
+extern "C" BOOL WINAPI AmePulseReadPlayer(UINT32 player, AmePulseInput* outIn, UINT32 cbSize, UINT32 consumeFlags) {
+    if (!outIn || cbSize < sizeof(AmePulseInput) || player >= (UINT32)AME_PLAYERS) return FALSE;
     if (!AmePulseEnsureStarted()) return FALSE;
 
     uint64_t hwTouch = 0;
@@ -1216,11 +1273,11 @@ extern "C" BOOL WINAPI AmePulseReadEx(AmePulseInput* outIn, UINT32 cbSize, UINT3
     uint32_t seq     = 0;
 
     const bool keyboard=__atomic_load_n(&g_pulseKeyboardEnabled,__ATOMIC_ACQUIRE);
-    const uint32_t keys=keyboard ? AmePulseReadRawKeyboard() : 0;
+    const uint32_t keys=keyboard ? AmePulseReadRawKeyboard((int)player) : 0;
     EnterCriticalSection(&g_pulseCs);
     if (g_pulseStarted!=1 || g_pulseStopReq.load()) { LeaveCriticalSection(&g_pulseCs); return FALSE; }
     // Core_execute and UpdateTouchPanel sample at different times.
-    if ((consumeFlags & AME_PULSE_CONSUME_ALL) && (g_buttonTime.pending || g_touchTime.pending)) {
+    if (player==0 && (consumeFlags & AME_PULSE_CONSUME_ALL) && (g_buttonTime.pending || g_touchTime.pending)) {
         const int64_t now=AmeNowQpc();
         if ((consumeFlags & AME_PULSE_CONSUME_BTN) && g_buttonTime.pending)
             AmeRecord(AmeButton,now,g_buttonTime.pending,AmeElapsedUs(g_buttonTime.pending,now,g_qpcFreq));
@@ -1231,9 +1288,13 @@ extern "C" BOOL WINAPI AmePulseReadEx(AmePulseInput* outIn, UINT32 cbSize, UINT3
         if (consumeFlags & AME_PULSE_CONSUME_TOUCH)
             g_touchTime.consume(now,g_timeline.touchRead,g_timeline.touchSamples,g_timeline.touchUs);
     }
-    hwTouch = g_touchEdges.read((consumeFlags & AME_PULSE_CONSUME_TOUCH) != 0);
-    hwBtn   = g_buttonEdges.read((consumeFlags & AME_PULSE_CONSUME_BTN) != 0);
+    hwTouch = g_touchEdges[player].read((consumeFlags & AME_PULSE_CONSUME_TOUCH) != 0);
+    hwBtn   = g_buttonEdges[player].read((consumeFlags & AME_PULSE_CONSUME_BTN) != 0);
     buses   = g_pulseActiveBuses;
+    if (__atomic_load_n(&g_pulsePolarEnabled, __ATOMIC_ACQUIRE)) {
+        uint64_t pt = __atomic_load_n(&g_portalPolarTouch[player], __ATOMIC_ACQUIRE);
+        if (pt) { hwTouch |= pt; buses |= AME_BUS_POLAR_TOUCH; }
+    }
     edgeQpc = g_pulseLastEdgeQpc;
     seq     = g_pulseSeq;
 
@@ -1247,15 +1308,16 @@ extern "C" BOOL WINAPI AmePulseReadEx(AmePulseInput* outIn, UINT32 cbSize, UINT3
     char aimeCard[24] = {};
     uint32_t aimeSeq  = 0;
     if (g_pulseShm) {
+        const AmePulseExt& ext = player ? g_pulseShm->ext2 : g_pulseShm->ext;
         UINT64 nowMs = GetTickCount64();
-        UINT64 hb    = g_pulseShm->ext_heartbeat_ms;
+        UINT64 hb    = ext.heartbeat_ms;
         if (hb != 0 && (nowMs >= hb) && (nowMs - hb) < 1500ULL) {
             buses   |= AME_BUS_SHM_IPC;
-            hwTouch |= g_pulseShm->ext_touch_mask;
-            hwBtn   |= g_pulseShm->ext_btn_mask;
+            hwTouch |= ext.touch_mask;
+            hwBtn   |= ext.btn_mask;
         }
-        aimeSeq = g_pulseShm->ext_aime_seq;
-        memcpy(aimeCard, g_pulseShm->ext_aime_card, 24);
+        aimeSeq = ext.aime_seq;
+        memcpy(aimeCard, ext.aime_card, 24);
         aimeCard[23] = 0;
     }
 
@@ -1270,23 +1332,33 @@ extern "C" BOOL WINAPI AmePulseReadEx(AmePulseInput* outIn, UINT32 cbSize, UINT3
 
     if (g_pulseShm) {
         g_pulseShm->host_pid=GetCurrentProcessId();
-        g_pulseShm->live_in=*outIn;
+        (player ? g_pulseShm->live_in2 : g_pulseShm->live_in)=*outIn;
     }
     LeaveCriticalSection(&g_pulseCs);
     return TRUE;
+}
+
+extern "C" BOOL WINAPI AmePulseReadEx(AmePulseInput* outIn, UINT32 cbSize, UINT32 consumeFlags) {
+    return AmePulseReadPlayer(0, outIn, cbSize, consumeFlags);
+}
+
+// Before the first device opens; a controller already seated keeps its player.
+extern "C" void WINAPI AmePulseSetPlayers(UINT32 players) {
+    __atomic_store_n(&g_pulsePlayers, players >= 2 ? 2 : 1, __ATOMIC_RELEASE);
 }
 
 extern "C" BOOL WINAPI AmePulseRead(AmePulseInput* outIn, UINT32 cbSize) {
     return AmePulseReadEx(outIn, cbSize, AME_PULSE_CONSUME_ALL);
 }
 
-extern "C" BOOL WINAPI AmePulseWriteLedMasked(const AmePulseOutput* inOut, UINT32 cbSize, UINT32 fieldMask) {
-    if (!inOut || cbSize < sizeof(AmePulseOutput)) return FALSE;
+extern "C" BOOL WINAPI AmePulseWriteLedPlayer(UINT32 player, const AmePulseOutput* inOut, UINT32 cbSize, UINT32 fieldMask) {
+    if (!inOut || cbSize < sizeof(AmePulseOutput) || player >= (UINT32)AME_PLAYERS) return FALSE;
     if (!AmePulseEnsureStarted()) return FALSE;
 
     EnterCriticalSection(&g_pulseCs);
     if (g_pulseStarted!=1 || g_pulseStopReq.load()) { LeaveCriticalSection(&g_pulseCs); return FALSE; }
-    AmePulseOutput merged = g_pulseOutState;
+    AmePulseOutput& state = g_pulseOutState[player];
+    AmePulseOutput merged = state;
     if (fieldMask & AME_LED_MASK_BUTTONS)   memcpy(merged.btn_rgb, inOut->btn_rgb, sizeof(merged.btn_rgb));
     if (fieldMask & AME_LED_MASK_BODY)      { merged.circle_lum = inOut->circle_lum; merged.body_lum = inOut->body_lum; merged.side_lum = inOut->side_lum; }
     if (fieldMask & AME_LED_MASK_BILLBOARD) memcpy(merged.billboard_rgb, inOut->billboard_rgb, sizeof(merged.billboard_rgb));
@@ -1294,20 +1366,24 @@ extern "C" BOOL WINAPI AmePulseWriteLedMasked(const AmePulseOutput* inOut, UINT3
     if (fieldMask & AME_LED_MASK_IND)       merged.indicators = inOut->indicators;
 
     bool dirty = false;
-    const uint8_t* a = (const uint8_t*)&g_pulseOutState;
+    const uint8_t* a = (const uint8_t*)&state;
     const uint8_t* b = (const uint8_t*)&merged;
     for (int i = 0; i < 34; i++) {
         if (a[i] != b[i]) { dirty = true; break; }
     }
-    if (dirty || g_pulseOutState.out_seq == 0) {
-        uint32_t nextSeq = g_pulseOutState.out_seq + 1;
-        g_pulseOutState = merged;
-        g_pulseOutState.out_seq = nextSeq;
-        if (g_pulseShm) g_pulseShm->live_out = g_pulseOutState;
+    if (dirty || state.out_seq == 0) {
+        uint32_t nextSeq = state.out_seq + 1;
+        state = merged;
+        state.out_seq = nextSeq;
+        if (g_pulseShm) (player ? g_pulseShm->live_out2 : g_pulseShm->live_out) = state;
         if (g_serviceWake) SetEvent(g_serviceWake);
     }
     LeaveCriticalSection(&g_pulseCs);
     return TRUE;
+}
+
+extern "C" BOOL WINAPI AmePulseWriteLedMasked(const AmePulseOutput* inOut, UINT32 cbSize, UINT32 fieldMask) {
+    return AmePulseWriteLedPlayer(0, inOut, cbSize, fieldMask);
 }
 
 extern "C" BOOL WINAPI AmePulseWriteLed(const AmePulseOutput* inOut, UINT32 cbSize) {

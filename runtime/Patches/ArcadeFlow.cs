@@ -28,8 +28,8 @@ namespace AmeRuntime.Patches
         private static Action<TimerController> _updateFreedomCounter;
         private static Action<TimerController> _countingDelayTime;
         private static MethodInfo _trackSkipPlayAnim;
-        private static double _quickRetryTime;
-        private static double _trackSkipTime;
+        [PerSide] private static double _quickRetryTime;
+        [PerSide] private static double _trackSkipTime;
         private static int _activeCardIndex;
 
         internal static void Install(Harmony h)

@@ -24,7 +24,10 @@ namespace AmeRuntime.ModHost
         private static bool _installed;
         private static readonly Regex PlateIdRx = new Regex(@"UI_Plate_(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex PartnerIdRx = new Regex(@"(\d+)", RegexOptions.Compiled);
-        private static PageFlow Pages => AmePluginHost.Lifecycle.Pages;
+        // Mods, prefetching and the timing report follow one player, side A. Side B's screens are tracked on
+        // their own so that nothing about them reaches those.
+        private static bool SideB => Patches.DualSide.Current == 1;
+        private static PageFlow Pages => SideB ? Patches.DualSide.PagesB : AmePluginHost.Lifecycle.Pages;
         private static readonly Dictionary<Type, GamePhase> Tracked = new Dictionary<Type, GamePhase>
         {
             [typeof(PowerOnProcess)] = GamePhase.Boot,
@@ -182,6 +185,7 @@ namespace AmeRuntime.ModHost
         {
             if (process == null) return;
             var name = process.GetType().Name;
+            if (SideB) { AmeLog.Info("[Flow/2P] " + name); return; }
             if (process is NextTrackProcess && Patches.PreparedCards.Enabled)
                 ScreenAssets.Selection.Begin(process);
             if (process is FadeProcess || process is BlackoutFadeProcess) Patches.PlayTiming.MarkHandoff();
@@ -206,6 +210,8 @@ namespace AmeRuntime.ModHost
             long setup = (System.Diagnostics.Stopwatch.GetTimestamp() - __state.Began) * 1000000L / System.Diagnostics.Stopwatch.Frequency;
             Patches.FrameEvents.Visit(__state.Id, (int)__state.Kind, true, setup);
             var instance = __state.Owner;
+            Patches.DualSide.Report(__state.Kind);
+            if (SideB) { ReadyB(__state); return; }
             AmeLog.Info($"[Visit] ready={__state.Id} page={(int)__state.Kind} active={(int)Pages.Phase} live={Pages.Live} sessionNo={Pages.Session} round={Pages.Track} setupUs={setup} screen={instance.GetType().Name}");
             var life = AmePluginHost.Lifecycle;
             var ev = new ProcessEvent(instance.GetType().Name, -1, instance);
@@ -256,15 +262,31 @@ namespace AmeRuntime.ModHost
             }
         }
 
+        private static void ReadyB(PageFlow.Page page)
+        {
+            AmeLog.Info($"[Visit/2P] ready={page.Id} screen={page.Owner.GetType().Name} sessionNo={Pages.Session} round={Pages.Track}");
+            if (page.Kind == GamePhase.TrackStart || page.Kind == GamePhase.Game || page.Kind == GamePhase.Result)
+                Patches.ChartJackets.Retain(page);
+            if (page.Kind == GamePhase.Game) Patches.PlayTiming.StartClocks();
+        }
+
+        private static void ReleasedB(PageFlow.Page page)
+        {
+            if (page.Kind == GamePhase.Game) Patches.PlayTiming.StopClocks();
+            Pages.Release(page.Owner);
+            AmeLog.Info($"[Visit/2P] retired={page.Id} active={Pages.Phase}");
+        }
+
         private static void PageReleasing(object __instance)
         {
-            if (__instance is GameProcess) Patches.PlayTiming.Releasing(__instance);
+            if (!SideB && __instance is GameProcess) Patches.PlayTiming.Releasing(__instance);
         }
 
         private static void PageReleased(object __instance, Exception __exception)
         {
             var page = Pages.Find(__instance);
             if (page == null) return;
+            if (SideB) { ReleasedB(page); return; }
             // Selection subscribers own layouts by process instance. Always
             // retire that instance, even if another selection is already ready.
             bool notify = page.Ready && (page.Kind==GamePhase.MusicSelect || Pages.Latest(page));
@@ -294,30 +316,30 @@ namespace AmeRuntime.ModHost
 
         private static void AfterAttractUpdate(AdvertiseProcess __instance)
         {
-            if (Pages.Showing(__instance))
+            if (!SideB && Pages.Showing(__instance))
                 AmePluginHost.Lifecycle.NotifyAttractUpdated(new ProcessEvent(nameof(AdvertiseProcess), -1, __instance));
         }
         private static void AfterMusicSelectUpdate(MusicSelectProcess __instance)
         {
-            if (!Pages.Showing(__instance)) return;
+            if (SideB || !Pages.Showing(__instance)) return;
             if (Patches.MemoryMaintenance.CanPrefetch) Patches.ChartJackets.Browse(__instance);
             AmePluginHost.Lifecycle.NotifyMusicSelectUpdated(new ProcessEvent(nameof(MusicSelectProcess), -1, __instance));
         }
         private static void AfterMusicSelectNext(MusicSelectProcess __instance)
         {
-            if (Pages.Showing(__instance))
+            if (!SideB && Pages.Showing(__instance))
                 AmePluginHost.Lifecycle.NotifyMusicSelectNext(new ProcessEvent(nameof(MusicSelectProcess), -1, __instance));
         }
         private static void AfterMusicSelectGameStart(MusicSelectProcess __instance)
         {
-            if (!Pages.PrepareTrack(__instance)) return;
+            if (!Pages.PrepareTrack(__instance) || SideB) return;
             Patches.ChartJackets.CancelSelection();
             AmePluginHost.Lifecycle.NotifyMusicSelectGameStarting(new ProcessEvent(nameof(MusicSelectProcess), -1, __instance));
         }
         private static void BeforeGameUpdate(out long __state) => __state = System.Diagnostics.Stopwatch.GetTimestamp();
         private static void AfterGameUpdate(GameProcess __instance, long __state)
         {
-            if (!Pages.Showing(__instance)) return;
+            if (SideB || !Pages.Showing(__instance)) return;
             Patches.PlayTiming.Tick(__state);
             AmePluginHost.Lifecycle.NotifyGameUpdated(new ProcessEvent(nameof(GameProcess), -1, __instance));
         }
@@ -327,7 +349,7 @@ namespace AmeRuntime.ModHost
             var slots = ResultSlots;
             if (slots == null) return;
             slots.Monitors[__instance.GetInstanceID()] = __0;
-            AmePluginHost.Lifecycle?.NotifyResultMonitorInitialized(new ProcessEvent(nameof(ResultMonitor), __0, __instance));
+            if (!SideB) AmePluginHost.Lifecycle?.NotifyResultMonitorInitialized(new ProcessEvent(nameof(ResultMonitor), __0, __instance));
         }
 
         private static void AfterResultSetStartData(ResultMonitor __instance, bool __5)

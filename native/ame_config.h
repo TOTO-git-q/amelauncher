@@ -35,6 +35,7 @@ struct AmeUnifiedConfig {
 
     // Aime
     char     activeCard[32];      // aime.activeCard (20-digit access code)
+    char     secondCard[32];      // aime.secondCard: the card player 2's card key swipes with display.dualSide; empty = none
 
     // Gameplay
     int32_t  lockCredits;         // gameplay.lockCredits (default 22, Freedom-mode safe)
@@ -46,7 +47,11 @@ struct AmeUnifiedConfig {
     bool     singularityQueueAhead;
     bool     rotateFlip180;
     bool     rtBoost;
+    bool     dualSide;            // display.dualSide: two players, who may part on the song select page
+    int32_t  monitorIndex;        // display.monitorIndex: 1-based screen index for player 1 (0 = unmanaged/offscreen)
     wchar_t  targetDisplay[32];
+    wchar_t  secondDisplay[32];   // display.secondDisplay: player 2's screen ("", device name, "same", or "offscreen")
+    int32_t  secondMonitorIndex;  // display.secondMonitorIndex: 1-based screen index for player 2 when secondDisplay is unset
     uint32_t selfHealOrient;
     uint32_t selfHealW;
     uint32_t selfHealH;
@@ -235,6 +240,33 @@ static void AmeCopyA(char* dst, size_t cap, const char* src) {
     dst[i] = 0;
 }
 
+// A card named in the aime section: an access code, or the label of one in aime.cards[]. `first` receives the
+// first card of the list when a label matches none.
+static bool AmeConfigCard(const char* as, const char* ae, const char* key, char (&out)[32], char (&first)[32]) {
+    char wanted[64] = {};
+    if (!AmeJsonReadString(as, ae, key, wanted, sizeof(wanted)) || !wanted[0]) return false;
+    size_t digits = 0;
+    while (wanted[digits] >= '0' && wanted[digits] <= '9') digits++;
+    if (!wanted[digits] && digits >= 16) { AmeCopyA(out, sizeof(out), wanted); return true; }
+    const char* cs = nullptr, *ce = nullptr;
+    if (!AmeJsonFindKey(as, ae, "cards", &cs, &ce) || !cs || cs >= ce || *cs != '[') return false;
+    const char* cur = cs + 1;
+    while (cur < ce) {
+        cur = AmeJsonSkipWs(cur, ce);
+        if (cur >= ce || *cur == ']') break;
+        if (*cur == ',') { cur++; continue; }
+        if (*cur != '{') break;
+        const char* oe = AmeJsonSkipValue(cur, ce);
+        char cname[64] = {}, ccode[32] = {};
+        AmeJsonReadString(cur, oe, "name", cname, sizeof(cname));
+        AmeJsonReadString(cur, oe, "accessCode", ccode, sizeof(ccode));
+        if (ccode[0] && !first[0]) AmeCopyA(first, sizeof(first), ccode);
+        if (cname[0] && ccode[0] && AmeJsonEqNoCaseA(cname, wanted)) { AmeCopyA(out, sizeof(out), ccode); return true; }
+        cur = oe;
+    }
+    return false;
+}
+
 static void AmeInitDefaultConfig() {
     memset(&g_ameCfg, 0, sizeof(g_ameCfg));
     g_ameCfg.offlineMode = false;
@@ -248,6 +280,7 @@ static void AmeInitDefaultConfig() {
     AmeCopyA(g_ameCfg.activeCard, sizeof(g_ameCfg.activeCard), "00000000000000000001");
     g_ameCfg.lockCredits = 22;
     g_ameCfg.freePlay = false;
+    g_ameCfg.monitorIndex = 1;
     AmeCopyA(g_ameCfg.pacer, sizeof(g_ameCfg.pacer), "singularity");
     g_ameCfg.singularityTearing = false;
     g_ameCfg.singularityQueueAhead = false;
@@ -366,46 +399,10 @@ static bool AmeLoadUnifiedConfig(HMODULE hSelf) {
     // aime (supports either direct 20-digit activeCard or label resolved via aime.cards[])
     const char* as = nullptr, *ae = nullptr;
     if (AmeJsonFindKey(s, e, "aime", &as, &ae)) {
-        char wanted[64] = {};
-        if (AmeJsonReadString(as, ae, "activeCard", wanted, sizeof(wanted)) && wanted[0]) {
-            bool allDigits = true;
-            size_t wlen = 0;
-            while (wanted[wlen]) {
-                if (wanted[wlen] < '0' || wanted[wlen] > '9') allDigits = false;
-                wlen++;
-            }
-            if (allDigits && wlen >= 16) {
-                AmeCopyA(g_ameCfg.activeCard, sizeof(g_ameCfg.activeCard), wanted);
-            } else {
-                // Resolve card label against aime.cards[]
-                bool matched = false;
-                char firstCode[32] = {};
-                const char* cs = nullptr, *ce = nullptr;
-                if (AmeJsonFindKey(as, ae, "cards", &cs, &ce) && cs && cs < ce && *cs == '[') {
-                    const char* cur = cs + 1;
-                    while (cur < ce) {
-                        cur = AmeJsonSkipWs(cur, ce);
-                        if (cur >= ce || *cur == ']') break;
-                        if (*cur == ',') { cur++; continue; }
-                        if (*cur != '{') break;
-                        const char* oe = AmeJsonSkipValue(cur, ce);
-                        char cname[64] = {}, ccode[32] = {};
-                        AmeJsonReadString(cur, oe, "name", cname, sizeof(cname));
-                        AmeJsonReadString(cur, oe, "accessCode", ccode, sizeof(ccode));
-                        if (ccode[0] && !firstCode[0]) AmeCopyA(firstCode, sizeof(firstCode), ccode);
-                        if (cname[0] && ccode[0] && AmeJsonEqNoCaseA(cname, wanted)) {
-                            AmeCopyA(g_ameCfg.activeCard, sizeof(g_ameCfg.activeCard), ccode);
-                            matched = true;
-                            break;
-                        }
-                        cur = oe;
-                    }
-                }
-                if (!matched && firstCode[0]) {
-                    AmeCopyA(g_ameCfg.activeCard, sizeof(g_ameCfg.activeCard), firstCode);
-                }
-            }
-        }
+        char first[32] = {};
+        if (!AmeConfigCard(as, ae, "activeCard", g_ameCfg.activeCard, first) && first[0])
+            AmeCopyA(g_ameCfg.activeCard, sizeof(g_ameCfg.activeCard), first);
+        AmeConfigCard(as, ae, "secondCard", g_ameCfg.secondCard, first);
     }
     // Env override (hot card switch)
     wchar_t envCard[64] = {};
@@ -448,8 +445,13 @@ static bool AmeLoadUnifiedConfig(HMODULE hSelf) {
         AmeJsonReadBool(ds, de, "singularityQueueAhead", &g_ameCfg.singularityQueueAhead);
         AmeJsonReadBool(ds, de, "rotateFlip180", &g_ameCfg.rotateFlip180);
         AmeJsonReadBool(ds, de, "rtBoost", &g_ameCfg.rtBoost);
+        AmeJsonReadBool(ds, de, "dualSide", &g_ameCfg.dualSide);
+        if (AmeJsonReadInt(ds, de, "monitorIndex", &v)) g_ameCfg.monitorIndex = (int32_t)v;
         if (AmeJsonReadString(ds, de, "targetDisplay", tmp, sizeof(tmp)))
             AmeUtf8ToWide(tmp, g_ameCfg.targetDisplay, 31);
+        if (AmeJsonReadString(ds, de, "secondDisplay", tmp, sizeof(tmp)))
+            AmeUtf8ToWide(tmp, g_ameCfg.secondDisplay, 31);
+        if (AmeJsonReadInt(ds, de, "secondMonitorIndex", &v)) g_ameCfg.secondMonitorIndex = (int32_t)v;
         if (AmeJsonReadInt(ds, de, "selfHealOrient", &v)) g_ameCfg.selfHealOrient = (uint32_t)v;
         if (AmeJsonReadInt(ds, de, "selfHealW", &v)) g_ameCfg.selfHealW = (uint32_t)v;
         if (AmeJsonReadInt(ds, de, "selfHealH", &v)) g_ameCfg.selfHealH = (uint32_t)v;

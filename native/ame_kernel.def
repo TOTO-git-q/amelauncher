@@ -5,13 +5,16 @@ EXPORTS
     AmeMarkFrame
     AmeQueryVideoBudget
     ExoskeletonSetBootHold
+    ExoskeletonLockDualCanvas
     AmeKernelVersion
     AmeKernelSelfTest
     ; AME_PULSE Universal Peripheral Manifold
     AmePulseRead
     AmePulseReadEx
+    AmePulseReadPlayer
     AmePulseWriteLed
     AmePulseWriteLedMasked
+    AmePulseWriteLedPlayer
     AmePulseStop
     AmePulseConfigure
     AmePulseEnumDevices
@@ -23,6 +26,8 @@ EXPORTS
     AmeAllsInit
     AmeAllsSetActiveCard
     AmeAllsTriggerScan
+    AmeAllsPreferReader
+    AmeAllsShareReader
     AmeAllsGetStatus
     ; Native Cake (8/8)
     GetEncryptedSize

@@ -126,8 +126,6 @@ struct AmeAllsAimeUnitState {
     uint8_t  resultValid;
     volatile LONG scanGen;
     volatile LONG resolving;
-    bool     prevEnterDown;
-    uint32_t extTapSeq;        // ext_aime_seq of the last external tap handed to a scan (each tap is read once)
 };
 
 struct AmeAllsCreditUnitState {
@@ -224,8 +222,11 @@ static AmeAllsInputUnitHandle  g_allsInP1  = { 1 };
 static AmeAllsOutputUnitHandle g_allsOutSys= { -1 };
 static AmeAllsOutputUnitHandle g_allsOutP0 = { 0 };
 static AmeAllsOutputUnitHandle g_allsOutP1 = { 1 };
-static uint32_t           g_allsPrevBtnMask     = 0;
-static uint32_t           g_allsCurrBtnMask     = 0;
+static uint32_t           g_allsPrevBtnMask[AME_PLAYERS] = {};
+static uint32_t           g_allsCurrBtnMask[AME_PLAYERS] = {};
+static uint32_t           g_allsTapSeq[AME_PLAYERS] = {};   // aime_seq of each slot's last tap handed to a scan (each tap is read once)
+static volatile LONG      g_allsPreferredReader = 0;        // who gets a tap on the shared reader when both sides ask for a card
+static volatile LONG      g_allsSharedReader = 0;           // both players on one credit: every card answers reader 0
 static uint64_t           g_allsGeneralOutBits  = 0;
 static uint8_t            g_allsPwmDuties[64]   = {};
 static uint16_t           g_allsBoardLedBits    = 0;
@@ -704,6 +705,7 @@ extern "C" void WINAPI AmeAllsInit() {
         g_ameCfg.pulsePolarTouch ? TRUE : FALSE,
         g_ameCfg.pulseSerialTouchPort, g_ameCfg.pulseSerialTouchBaud,
         g_ameCfg.pulseSerialLedPort, g_ameCfg.pulseSerialLedBaud);
+    AmePulseSetPlayers(g_ameCfg.dualSide ? 2u : 1u);
     if (g_ameCfg.customRuleCount > 0) {
         AmePulseSetCustomRules(g_ameCfg.customRules, (int)g_ameCfg.customRuleCount);
     }
@@ -751,6 +753,65 @@ extern "C" uint32_t WINAPI AmeAllsGetStatus() {
 // ----------------------------------------------------------------------------
 static bool AmeAllsCommitBackupSaves(bool forceSync);
 
+static bool AmeAllsScanning(const AmeAllsAimeUnitState& u) { return u.isBusy && u.confirm == 0; }
+
+// Which scan a tap on slot `player` answers. Slot 0 is the machine's one reader: with two sides it serves whoever is
+// asking for a card, and the side the game prefers when both are.
+static AmeAllsAimeUnitState* AmeAllsTapTarget(int player) {
+    if (g_allsSharedReader) return &g_allsAimeUnits[0];
+    if (player != 0 || !g_ameCfg.dualSide) return &g_allsAimeUnits[player];
+    int first = g_allsPreferredReader == 1 ? 1 : 0;
+    return &g_allsAimeUnits[AmeAllsScanning(g_allsAimeUnits[first]) || !AmeAllsScanning(g_allsAimeUnits[1 - first]) ? first : 1 - first];
+}
+
+extern "C" void WINAPI AmeAllsPreferReader(int32_t player) { g_allsPreferredReader = player == 1 ? 1 : 0; }
+
+// 1: both players on one credit. Every card, player 2's included, answers the machine's one reader.
+extern "C" void WINAPI AmeAllsShareReader(int32_t shared) { g_allsSharedReader = shared != 0 ? 1 : 0; }
+
+static void AmeAllsPollReader(int player, const AmePulseInput& snap, bool keyDown) {
+    static uint32_t s_reportedSeq[AME_PLAYERS] = {};   // one log line per ignored tap, not one per frame it stays on the slot
+    static bool s_keyDown[AME_PLAYERS] = {};
+    AmeAllsAimeUnitState* own = &g_allsAimeUnits[g_allsSharedReader ? 0 : player];
+    bool keyEdge = keyDown && !s_keyDown[player];
+    s_keyDown[player] = keyDown;
+
+    // An external tap is one aime_seq step with the access code still on the slot: like a card held to the reader, it
+    // is read by the scan running while it is there, once. The same card tapped again later is a new step, so a second
+    // credit reads it again. A FeliCa card comes as 'F' + its IDm; the AimeDB gives its access code.
+    AmeAllsAimeUnitState* u = AmeAllsTapTarget(player);
+    bool cardOn = (snap.aime_card[0] >= '0' && snap.aime_card[0] <= '9') || snap.aime_card[0] == 'F';
+    if (cardOn && snap.aime_seq != g_allsTapSeq[player]) {
+        if (AmeAllsScanning(*u)) {
+            char card[24] = {};
+            for (int i = 0; i < 23; i++) card[i] = snap.aime_card[i];
+            g_allsTapSeq[player] = snap.aime_seq;
+            uint8_t idm[8];
+            if (card[0] != 'F') AmeAllsBeginCardResolve(u, card, false);
+            else if (AmeAllsParseFelicaTap(card, idm)) AmeAllsBeginFelicaResolve(u, idm);
+            else AmeAllsLogReader("card tap ignored: malformed FeliCa id", u->busyCommand);
+        } else if (snap.aime_seq != s_reportedSeq[player]) {
+            s_reportedSeq[player] = snap.aime_seq;
+            AmeAllsLogReader(u->isBusy ? "card tap ignored: waiting for a confirm" : "card tap ignored: reader not scanning", u->busyCommand);
+        }
+    }
+
+    // The card key swipes the card chosen in the launcher, player 2's its own one: one account cannot be on both sides.
+    if (player == 0 && u->isBusy && AmeAllsScanning(*u) && __sync_val_compare_and_swap(&g_allsManualScanReq, 1, 0) == 1) keyEdge = true;
+    else u = own;
+    if (!keyEdge) return;
+    if (!AmeAllsScanning(*u)) {
+        AmeAllsLogReader(u->isBusy ? "card key ignored: waiting for a confirm" : "card key ignored: reader not scanning", u->busyCommand);
+        return;
+    }
+    char active[32];
+    EnterCriticalSection(&g_allsCs);
+    AmeCopyA(active, sizeof(active), player == 1 || u->index == 1 ? g_ameCfg.secondCard : g_allsActiveCardA);
+    LeaveCriticalSection(&g_allsCs);
+    if (active[0]) AmeAllsBeginCardResolve(u, active, false);
+    else AmeAllsLogReader("card key ignored: no aime.secondCard chosen for player 2", u->busyCommand);
+}
+
 extern "C" void WINAPI Core_execute() {
     AmeAllsInit();
 
@@ -758,13 +819,20 @@ extern "C" void WINAPI Core_execute() {
     AmeAllsCommitBackupSaves(false);
 
     // 1. Sample AME_PULSE unified button manifold once per frame — consume ONLY BTN latch so Touch micro-taps are preserved!
-    AmePulseInput snap = {};
-    AmePulseReadEx(&snap, (UINT32)sizeof(snap), AME_PULSE_CONSUME_BTN);
-    g_allsPrevBtnMask = g_allsCurrBtnMask;
-    g_allsCurrBtnMask = snap.btn_mask;
+    AmePulseInput snap[AME_PLAYERS] = {};
+    const int players = g_ameCfg.dualSide ? 2 : 1;
+    uint32_t system = 0;
+    for (int p = 0; p < players; p++) {
+        AmePulseReadPlayer((UINT32)p, &snap[p], (UINT32)sizeof(snap[p]), AME_PULSE_CONSUME_BTN);
+        system |= snap[p].btn_mask & (AME_BTN_TEST | AME_BTN_SERVICE | AME_BTN_COIN);   // the machine's, on either controller
+    }
+    for (int p = 0; p < players; p++) {
+        g_allsPrevBtnMask[p] = g_allsCurrBtnMask[p];
+        g_allsCurrBtnMask[p] = snap[p].btn_mask | system;
+    }
 
     // 2. Coin rising edge -> add credit
-    uint32_t coinRising = (g_allsCurrBtnMask & ~g_allsPrevBtnMask) & AME_BTN_COIN;
+    uint32_t coinRising = (g_allsCurrBtnMask[0] & ~g_allsPrevBtnMask[0]) & AME_BTN_COIN;
     if (coinRising && !g_allsCoinInIgnored) {
         if (g_allsCreditUnits[0].credit < 99u) g_allsCreditUnits[0].credit++;
     }
@@ -772,47 +840,10 @@ extern "C" void WINAPI Core_execute() {
         g_allsCreditUnits[0].credit = (uint32_t)g_ameCfg.lockCredits;
     }
 
-    // 3. Poll active AimeUnit[0] scan (External NFC SHM / Foreground Enter key / AIME_SCAN / Manual trigger)
-    AmeAllsAimeUnitState* u0 = &g_allsAimeUnits[0];
+    // 3. Card taps (reader / phone / launcher over the shared page, the card key, the launcher's scan button)
     bool fgEnter = AmePulseIsOurProcessForeground() && ((GetAsyncKeyState(0x0D /* VK_RETURN */) & 0x8000) != 0);
-    bool enterDown = fgEnter || ((g_allsCurrBtnMask & AME_BTN_AIME_SCAN) != 0);
-    bool enterEdge = enterDown && !u0->prevEnterDown;
-    u0->prevEnterDown = enterDown;
-    // An external tap (card reader / phone / launcher over the shared page) is one ext_aime_seq step with the
-    // access code still on the slot: like a card held to the reader, it is read by the scan running while it is
-    // there, once. The same card tapped again later is a new step, so a second credit reads it again. A FeliCa card
-    // comes as 'F' + its IDm; the AimeDB gives its access code.
-    bool extCardOn = (snap.aime_card[0] >= '0' && snap.aime_card[0] <= '9') || snap.aime_card[0] == 'F';
-    bool extTapNew = extCardOn && snap.aime_seq != u0->extTapSeq;
-    bool scanning = u0->isBusy && u0->confirm == 0;
-    if ((enterEdge || extTapNew) && !scanning) {
-        static uint32_t s_reportedSeq = 0;   // one log line per ignored tap, not one per frame it stays on the slot
-        if (enterEdge || snap.aime_seq != s_reportedSeq) {
-            s_reportedSeq = snap.aime_seq;
-            AmeAllsLogReader(u0->isBusy ? "card tap ignored: waiting for a confirm" : "card tap ignored: reader not scanning",
-                             u0->busyCommand);
-        }
-    }
-
-    if (scanning) {
-        if (extTapNew) {
-            char extCard[24] = {};
-            for (int i = 0; i < 23; i++) extCard[i] = snap.aime_card[i];
-            u0->extTapSeq = snap.aime_seq;
-            uint8_t idm[8];
-            if (extCard[0] != 'F') AmeAllsBeginCardResolve(u0, extCard, false);
-            else if (AmeAllsParseFelicaTap(extCard, idm)) AmeAllsBeginFelicaResolve(u0, idm);
-            else AmeAllsLogReader("card tap ignored: malformed FeliCa id", u0->busyCommand);
-        }
-
-        if (u0->isBusy && (enterEdge || __sync_val_compare_and_swap(&g_allsManualScanReq, 1, 0) == 1)) {
-            char active[32];
-            EnterCriticalSection(&g_allsCs);
-            AmeCopyA(active, sizeof(active), g_allsActiveCardA);
-            LeaveCriticalSection(&g_allsCs);
-            AmeAllsBeginCardResolve(u0, active, false);
-        }
-    }
+    for (int p = 0; p < players; p++)
+        AmeAllsPollReader(p, snap[p], (p == 0 && fgEnter) || (g_allsCurrBtnMask[p] & AME_BTN_AIME_SCAN) != 0);
 }
 
 extern "C" uint8_t  WINAPI Core_isReady() { AmeAllsInit(); return 1; }
@@ -1145,7 +1176,7 @@ extern "C" uint8_t  WINAPI Aime_isAvailable() { AmeAllsInit(); return 1; }
 extern "C" uint8_t  WINAPI Aime_isDBAlive() { AmeAllsInit(); return (g_ameCfg.offlineMode || g_allsAimeDbAlive) ? 1 : 0; }
 extern "C" uint8_t  WINAPI Aime_isFirmUpdating() { return 0; }
 extern "C" float    WINAPI Aime_getFirmUpdateProgress() { return 1.0f; }
-extern "C" int32_t  WINAPI Aime_getUnitCount() { return 1; }
+extern "C" int32_t  WINAPI Aime_getUnitCount() { AmeAllsInit(); return g_ameCfg.dualSide ? 2 : 1; }
 extern "C" void*    WINAPI Aime_getUnit(int32_t idx) { AmeAllsInit(); return &g_allsAimeUnits[(idx == 1) ? 1 : 0]; }
 extern "C" int32_t  WINAPI Aime_getCampaignInfoCount() { return 0; }
 extern "C" void*    WINAPI Aime_getCampaignInfo(int32_t idx) { (void)idx; return nullptr; }
@@ -1165,7 +1196,7 @@ static void AmeAllsPushAimeLed(AmeAllsAimeUnitState* u) {
     out.aime_rgb[0] = u->ledR;
     out.aime_rgb[1] = u->ledG;
     out.aime_rgb[2] = u->ledB;
-    AmePulseWriteLedMasked(&out, (UINT32)sizeof(out), AME_LED_MASK_AIME);
+    AmePulseWriteLedPlayer((UINT32)u->index, &out, (UINT32)sizeof(out), AME_LED_MASK_AIME);
 }
 
 extern "C" uint8_t  WINAPI AimeUnit_canStart(void* unit) {
@@ -1751,7 +1782,7 @@ static uint32_t AmeAllsMapSwitchToPulseMask(void* unit, const wchar_t* idValue) 
     if (AmeAllsEqNoCaseW(idValue, L"test"))    return AME_BTN_TEST;
     if (AmeAllsEqNoCaseW(idValue, L"service")) return AME_BTN_SERVICE;
     if (AmeAllsEqNoCaseW(idValue, L"coin"))    return AME_BTN_COIN;
-    if (kind == 1) return 0u; // 2P switches stay off in single-player manifold
+    if (kind == 1 && !g_ameCfg.dualSide) return 0u; // nobody holds player 2's controller
 
     if (AmeAllsEqNoCaseW(idValue, L"select"))    return AME_BTN_SELECT;
     if (AmeAllsEqNoCaseW(idValue, L"button_01")) return AME_BTN_1;
@@ -1791,25 +1822,31 @@ static bool AmeAllsSwitchLevel(void* unit, const wchar_t* id, uint32_t btnMask) 
     return AmeAllsSwitchActiveLow(id) ? !pressed : pressed;
 }
 
+// One player: g_allsCurrBtnMask[1] is never sampled, and the 2P unit keeps reading the 1P levels
+// for TEST/SERVICE/COIN exactly as before two players existed (its own buttons stay unmapped).
+static int AmeAllsUnitPlayer(void* unit) {
+    return g_ameCfg.dualSide && unit && ((AmeAllsInputUnitHandle*)unit)->kind == 1 ? 1 : 0;
+}
+
 extern "C" uint8_t  WINAPI InputUnit_exists(void* unit, const wchar_t* id) {
     return (AmeAllsMapSwitchToPulseMask(unit, id) != 0u) ? 1 : 0;
 }
 extern "C" int64_t  WINAPI InputUnit_getValue(void* unit, const wchar_t* id) {
-    return AmeAllsSwitchLevel(unit, id, g_allsCurrBtnMask) ? 1 : 0;
+    return AmeAllsSwitchLevel(unit, id, g_allsCurrBtnMask[AmeAllsUnitPlayer(unit)]) ? 1 : 0;
 }
 extern "C" int64_t  WINAPI InputUnit_getDirectValue(void* unit, const wchar_t* id) {
     return InputUnit_getValue(unit, id);
 }
 extern "C" int64_t  WINAPI InputUnit_getDelta(void* unit, const wchar_t* id) {
-    int64_t c = AmeAllsSwitchLevel(unit, id, g_allsCurrBtnMask) ? 1 : 0;
-    int64_t p = AmeAllsSwitchLevel(unit, id, g_allsPrevBtnMask) ? 1 : 0;
+    int64_t c = AmeAllsSwitchLevel(unit, id, g_allsCurrBtnMask[AmeAllsUnitPlayer(unit)]) ? 1 : 0;
+    int64_t p = AmeAllsSwitchLevel(unit, id, g_allsPrevBtnMask[AmeAllsUnitPlayer(unit)]) ? 1 : 0;
     return c - p;
 }
 extern "C" int64_t  WINAPI InputUnit_getMinValue(void* unit, const wchar_t* id) { (void)unit; (void)id; return 0; }
 extern "C" int64_t  WINAPI InputUnit_getMaxValue(void* unit, const wchar_t* id) { (void)unit; (void)id; return 1; }
 extern "C" int32_t  WINAPI InputUnit_getSwitchFlipDelta(void* unit, const wchar_t* id, uint8_t toOn) {
-    bool c = AmeAllsSwitchLevel(unit, id, g_allsCurrBtnMask);
-    bool p = AmeAllsSwitchLevel(unit, id, g_allsPrevBtnMask);
+    bool c = AmeAllsSwitchLevel(unit, id, g_allsCurrBtnMask[AmeAllsUnitPlayer(unit)]);
+    bool p = AmeAllsSwitchLevel(unit, id, g_allsPrevBtnMask[AmeAllsUnitPlayer(unit)]);
     if (toOn) return (c && !p) ? 1 : 0;
     return (!c && p) ? 1 : 0;
 }
@@ -1859,15 +1896,15 @@ extern "C" void*    WINAPI UsbIONode_getUniqueInput(void* n) { return n; }
 extern "C" void*    WINAPI UsbIONode_getUniqueOutput(void* n) { return n; }
 extern "C" int32_t  WINAPI UsbIOSwitchInput_getPlayerCount(void* i) { (void)i; return 2; }
 extern "C" int32_t  WINAPI UsbIOSwitchInput_MaxPlayerBitCount_get() { return 16; }
-extern "C" uint64_t WINAPI UsbIOSwitchInput_getPlayerBits(void* i, int32_t p) { (void)i; return (p == 0) ? (uint64_t)(g_allsCurrBtnMask & 0xFFFFu) : 0ULL; }
-extern "C" uint8_t  WINAPI UsbIOSwitchInput_isPlayerOn(void* i, int32_t p, int32_t b) { (void)i; return (p == 0 && b >= 0 && b < 16 && ((g_allsCurrBtnMask >> b) & 1u)) ? 1 : 0; }
+extern "C" uint64_t WINAPI UsbIOSwitchInput_getPlayerBits(void* i, int32_t p) { (void)i; return (p == 0 || p == 1) ? (uint64_t)(g_allsCurrBtnMask[p] & 0xFFFFu) : 0ULL; }
+extern "C" uint8_t  WINAPI UsbIOSwitchInput_isPlayerOn(void* i, int32_t p, int32_t b) { (void)i; return ((p == 0 || p == 1) && b >= 0 && b < 16 && ((g_allsCurrBtnMask[p] >> b) & 1u)) ? 1 : 0; }
 extern "C" uint8_t  WINAPI UsbIOSwitchInput_getPlayerFlipCount(void* i, int32_t p, int32_t b, uint8_t toOn) {
     (void)i;
-    if (p != 0 || b < 0 || b >= 16) return 0;
-    bool c = ((g_allsCurrBtnMask >> b) & 1u) != 0, pr = ((g_allsPrevBtnMask >> b) & 1u) != 0;
+    if (p < 0 || p > 1 || b < 0 || b >= 16) return 0;
+    bool c = ((g_allsCurrBtnMask[p] >> b) & 1u) != 0, pr = ((g_allsPrevBtnMask[p] >> b) & 1u) != 0;
     return toOn ? ((c && !pr) ? 1 : 0) : ((!c && pr) ? 1 : 0);
 }
-extern "C" uint8_t  WINAPI UsbIOSwitchInput_isTestOn(void* i) { (void)i; return (g_allsCurrBtnMask & AME_BTN_TEST) ? 1 : 0; }
+extern "C" uint8_t  WINAPI UsbIOSwitchInput_isTestOn(void* i) { (void)i; return (g_allsCurrBtnMask[0] & AME_BTN_TEST) ? 1 : 0; }
 extern "C" uint8_t  WINAPI UsbIOSwitchInput_isTiltOn(void* i) { (void)i; return 0; }
 extern "C" uint8_t  WINAPI UsbIOSwitchInput_getTestFlipCount(void* i, uint8_t toOn) { return UsbIOSwitchInput_getPlayerFlipCount(i, 0, 9, toOn); }
 extern "C" uint8_t  WINAPI UsbIOSwitchInput_getTiltFlipCount(void* i, uint8_t toOn) { (void)i; (void)toOn; return 0; }

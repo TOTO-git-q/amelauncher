@@ -27,11 +27,11 @@ namespace AmeRuntime.Patches
     {
         private static ScoreBook _book;
         private static volatile ScoreBook.Pages _pages;
-        private static readonly string[] Cards = { "", "" };      // the card each side logged in with, "" for a guest
-        private static readonly Guest[] Guests = new Guest[2];    // whom each guest of this credit plays for, once asked
-        private static readonly bool[] Shown = new bool[2];       // this guest is playing on their merged bests
-        private static readonly bool[] Fresh = new bool[2];       // the first music select after this login is still to come
-        private static bool _cardLogin;
+        [PerSide(Credit = true)] private static string[] Cards = { "", "" };      // the card each side logged in with, "" for a guest
+        [PerSide(Credit = true)] private static Guest[] Guests = new Guest[2];    // whom each guest of this credit plays for, once asked
+        [PerSide(Credit = true)] private static bool[] Shown = new bool[2];       // this guest is playing on their merged bests
+        [PerSide(Credit = true)] private static bool[] Fresh = new bool[2];       // the first music select after this login is still to come
+        [PerSide(Credit = true)] private static bool _cardLogin;
 
         internal static void Install(Harmony h)
         {
@@ -100,7 +100,7 @@ namespace AmeRuntime.Patches
         {
             if (Guests[player] == null)
             {
-                bool nobody = !ScoreAndNetwork.GuestOnly && _cardLogin || player != 0 && Singleton<UserDataManager>.Instance.GetUserData(0).IsEntry;
+                bool nobody = !ScoreAndNetwork.GuestOnly && _cardLogin || player != 0 && (DualSide.Seeded || Singleton<UserDataManager>.Instance.GetUserData(0).IsEntry);
                 Guests[player] = new Guest { Person = nobody ? null : ScoreBook.PersonOf(AmeRuntimeConfig.ActiveCode) };
             }
             return Guests[player].Person;

@@ -85,7 +85,7 @@ namespace AmeRuntime.Patches
         internal void Release()
         {
             Stop(_source);
-            if (this==Selection && PreparedCards.Enabled) PreparedCards.Clear();
+            if (this==Selection && PreparedCards.Enabled && !DualSide.Enabled) PreparedCards.Clear();
             Array.Clear(_held,0,_held.Length);
         }
 

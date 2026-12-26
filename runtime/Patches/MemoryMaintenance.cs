@@ -35,7 +35,7 @@ namespace AmeRuntime.Patches
         // very next selector update after cancelling a batch. On-demand
         // loading never waits for memory or an asynchronous unload.
         internal static bool CanPrefetch => _allowPrefetch && !_pressure && !_disabled &&
-            !Plan.Pending && ModHost.AmePluginHost.Lifecycle?.Pages.CanMaintain == true;
+            !Plan.Pending && ModHost.AmePluginHost.Lifecycle?.Pages.CanMaintain == true && DualSide.CanMaintain;
         private static readonly bool Detailed=Environment.GetEnvironmentVariable("AME_FRAME_DIAGNOSTICS")=="1";
         private static readonly WeakReference[] OldPages=new WeakReference[32];
         private static readonly int[] Kinds=new int[32];
@@ -124,7 +124,7 @@ namespace AmeRuntime.Patches
         {
             if (_disabled) return;
             if (_pending != null && _pending.isDone) Completed(_pending);
-            if (ModHost.AmePluginHost.Lifecycle?.Pages.CanMaintain != true) return;
+            if (ModHost.AmePluginHost.Lifecycle?.Pages.CanMaintain != true || !DualSide.CanMaintain) return;
             long now = Stopwatch.GetTimestamp();
             if (!_unreported && !_pressure && !_postSong && now - _lastCheck < 2 * Clock) return;
             _lastCheck = now;

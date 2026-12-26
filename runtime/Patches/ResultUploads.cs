@@ -8,8 +8,8 @@ namespace AmeRuntime.Patches
     internal sealed class ResultUploads
     {
         private readonly Queue<Action> _pending = new Queue<Action>();
-        private readonly HashSet<string> _scheduled = new HashSet<string>();
-        private readonly HashSet<string> _savedLogs = new HashSet<string>();
+        private HashSet<string> _scheduled = new HashSet<string>();
+        private HashSet<string> _savedLogs = new HashSet<string>();
         private Action _resume;
         private bool _busy, _roundFailed;
         private int _generation;
@@ -19,12 +19,15 @@ namespace AmeRuntime.Patches
             ++_generation;
             _busy = false;
             _pending.Clear();
-            _scheduled.Clear();
-            _savedLogs.Clear();
+            _scheduled = new HashSet<string>();
+            _savedLogs = new HashSet<string>();
             _resume = null;
             _roundFailed = false;
             ScoreSaveTip.Hide();
         }
+
+        /// <summary>A queue of its own for a player who goes on alone, with one record of what this credit has sent.</summary>
+        internal ResultUploads Branch() => new ResultUploads { _scheduled = _scheduled, _savedLogs = _savedLogs };
 
         internal void Enqueue(int player, int track, Func<bool, Action<bool>, Action> prepare)
         {

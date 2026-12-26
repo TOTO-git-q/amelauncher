@@ -403,6 +403,7 @@ typedef void    (WINAPI* PFN_D3D11RSSetScissorRects)(void* pCtx, UINT NumRects, 
 typedef void    (WINAPI* PFN_D3D11HSSetShader)(void* pCtx, IUnknownExact* pHS, IUnknownExact* const* ppCI, UINT NumCI);
 typedef void    (WINAPI* PFN_D3D11DSSetShader)(void* pCtx, IUnknownExact* pDS, IUnknownExact* const* ppCI, UINT NumCI);
 typedef void    (WINAPI* PFN_D3D11CopyResource)(void* pCtx, IUnknownExact* pDst, IUnknownExact* pSrc);
+typedef void    (WINAPI* PFN_D3D11ClearRTV)(void* pCtx, IUnknownExact* pRTV, const float ColorRGBA[4]);
 typedef void    (WINAPI* PFN_D3D11ResolveSubresource)(void* pCtx, IUnknownExact* pDst, UINT DstSub, IUnknownExact* pSrc, UINT SrcSub, DXGI_FORMAT Format);
 typedef void    (WINAPI* PFN_D3D11Flush)(void* pCtx);
 
@@ -613,11 +614,20 @@ static constexpr UINT  SWP_NOMOVE             = 0x0002u;
 static constexpr UINT  SWP_NOACTIVATE         = 0x0010u;
 static constexpr UINT  GW_HWNDPREV            = 3u;
 static constexpr DWORD DWMWA_CLOAKED          = 14u;
+struct MINMAXINFO {
+    POINT ptReserved;
+    POINT ptMaxSize;
+    POINT ptMaxPosition;
+    POINT ptMinTrackSize;
+    POINT ptMaxTrackSize;
+};
+
 static constexpr UINT  WM_DESTROY             = 0x0002u;
 static constexpr UINT  WM_SIZE                = 0x0005u;
 static constexpr UINT  WM_ACTIVATE            = 0x0006u;
 static constexpr UINT  WM_SETFOCUS            = 0x0007u;
 static constexpr UINT  WM_CLOSE               = 0x0010u;
+static constexpr UINT  WM_GETMINMAXINFO       = 0x0024u;
 static constexpr UINT  WM_WINDOWPOSCHANGING   = 0x0046u;
 static constexpr UINT  WM_WINDOWPOSCHANGED    = 0x0047u;
 static constexpr UINT  WM_DISPLAYCHANGE       = 0x007Eu;
@@ -625,6 +635,11 @@ static constexpr UINT  WM_KEYDOWN             = 0x0100u;
 static constexpr UINT  WM_KEYUP               = 0x0101u;
 static constexpr UINT  WM_CHAR                = 0x0102u;
 static constexpr UINT  WM_TIMER               = 0x0113u;
+static constexpr UINT  WM_POINTERUPDATE       = 0x0245u;
+static constexpr UINT  WM_POINTERDOWN         = 0x0246u;
+static constexpr UINT  WM_POINTERUP           = 0x0247u;
+static constexpr UINT  WM_POINTERLEAVE        = 0x024Au;
+static constexpr UINT  WM_POINTERCAPTURECHANGED = 0x024Cu;
 static constexpr UINT  WM_DPICHANGED          = 0x02E0u;
 static constexpr UINT  WM_APP_PORTAL_QUIT     = 0x8001u;
 static constexpr UINT  WM_APP_PORTAL_RAISE    = 0x8002u;

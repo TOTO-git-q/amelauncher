@@ -26,6 +26,21 @@ namespace AmeRuntime.Patches
         private static readonly FrameDistribution Opening = new FrameDistribution();
         private static readonly FrameDistribution Remainder = new FrameDistribution();
 
+        // What a song needs whichever side plays it. The report around it is side A's alone.
+        internal static void StartClocks()
+        {
+            NoteMotion.Begin();
+            MusicClock.Begin();
+            AnswerSound.Begin();
+        }
+
+        internal static void StopClocks()
+        {
+            NoteMotion.End();
+            MusicClock.End();
+            AnswerSound.End();
+        }
+
         internal static void Start(object instance)
         {
             if (ReferenceEquals(_owner, instance)) return;
@@ -47,9 +62,7 @@ namespace AmeRuntime.Patches
                 _performanceStart = 0;
                 Opening.Clear();
                 Remainder.Clear();
-                NoteMotion.Begin();
-                MusicClock.Begin();
-                AnswerSound.Begin();
+                StartClocks();
                 _tracking = true;
                 MemoryMaintenance.Ready();
                 FrameEvents.Song(1);
@@ -170,9 +183,7 @@ namespace AmeRuntime.Patches
                 MemoryMaintenance.ExitEnd();
                 int gcPlaying = _gcActiveStart >= 0 && _gcActiveEnd >= _gcActiveStart ? _gcActiveEnd - _gcActiveStart : -1;
                 int gcExit = _gcRelease < 0 ? -1 : gcFinish - _gcRelease;
-                NoteMotion.End();
-                MusicClock.End();
-                AnswerSound.End();
+                StopClocks();
                 bool native = ExoskeletonLink.TrySample(out var sampled) && _hadBase;
                 var _base = _begin.Video;
                 var end = sampled.Video;

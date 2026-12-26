@@ -31,6 +31,7 @@ namespace AmeRuntime
         public bool IsAudioExclusive => (Flags & (1u << 4)) != 0;
         public bool IsRtBoost        => (Flags & (1u << 5)) != 0;
         public bool IsTearingActive  => (Flags & (1u << 6)) != 0;
+        public bool IsDualScreen     => (Flags & (1u << 7)) != 0;
         public float AudioLatencyMs  => AudioSampleRate > 0 ? (AudioBufferFrames * 1000f / AudioSampleRate) : 0f;
     }
 
@@ -78,6 +79,7 @@ namespace AmeRuntime
         private static IntPtr _kernelMod;
         private static QueryStateDelegate _query;
         private static SetBootHoldDelegate _setBootHold;
+        private static SetBootHoldDelegate _lockDualCanvas;
 
         public static IntPtr KernelHandle
         {
@@ -109,6 +111,9 @@ namespace AmeRuntime
                 IntPtr pHold = GetProcAddress(_kernelMod, "ExoskeletonSetBootHold");
                 if (pHold != IntPtr.Zero)
                     _setBootHold = (SetBootHoldDelegate)Marshal.GetDelegateForFunctionPointer(pHold, typeof(SetBootHoldDelegate));
+                IntPtr pDualLock = GetProcAddress(_kernelMod, "ExoskeletonLockDualCanvas");
+                if (pDualLock != IntPtr.Zero)
+                    _lockDualCanvas = (SetBootHoldDelegate)Marshal.GetDelegateForFunctionPointer(pDualLock, typeof(SetBootHoldDelegate));
             }
             catch { }
         }
@@ -133,6 +138,12 @@ namespace AmeRuntime
         {
             EnsureResolved();
             try { _setBootHold?.Invoke(hold ? 1 : 0); } catch { }
+        }
+
+        public static void LockDualCanvas(bool locked)
+        {
+            EnsureResolved();
+            try { _lockDualCanvas?.Invoke(locked ? 1 : 0); } catch { }
         }
     }
 }

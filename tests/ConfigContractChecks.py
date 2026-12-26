@@ -63,7 +63,7 @@ def kernel():
     load = source[source.index('static bool AmeLoadUnifiedConfig'):]
     rules = load.index('"customRules"')
     keys = {}
-    for call in re.finditer(r'AmeJsonRead(?:String|Bool|Int)\((\w+), \w+, "(\w+)"(.*)', load):
+    for call in re.finditer(r'(?:AmeJsonRead(?:String|Bool|Int)|AmeConfigCard)\((\w+), \w+, "(\w+)"(.*)', load):
         scope, key, rest = call.groups()
         prefix = scopes.get(scope) if scope != 'cur' else 'pulse.customRules.' if call.start() > rules else 'aime.cards.'
         target = re.search(r'g_ameCfg\.(\w+)', rest) or re.match(r'[^\n]*\n[^\n]*?g_ameCfg\.(\w+)', load[call.start():])

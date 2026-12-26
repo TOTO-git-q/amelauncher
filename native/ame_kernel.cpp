@@ -39,10 +39,13 @@ static constexpr UINT32 EXO_FLAG_AUDIO_ARMED       = 1u << 3;
 static constexpr UINT32 EXO_FLAG_AUDIO_EXCL_LOCKED = 1u << 4;
 static constexpr UINT32 EXO_FLAG_RT_BOOST          = 1u << 5;
 static constexpr UINT32 EXO_FLAG_TEARING_ACTIVE    = 1u << 6;
+static constexpr UINT32 EXO_FLAG_DUAL_SCREEN       = 1u << 7;
 
 static volatile LONG   g_exoVideoActive       = 0;
 static volatile LONG   g_exoSingularityActive = 0;
 static volatile LONG   g_exoTearingActive     = 0;
+static volatile LONG   g_exoDualScreenActive  = 0;
+static volatile LONG   g_dualCanvasLocked     = 0;
 static volatile UINT32 g_exoPresentCount      = 0;
 static volatile UINT32 g_exoLastJitUs         = 0;
 // Monotonic counters, sampled by the managed layer only at phase boundaries.
@@ -414,8 +417,272 @@ static void RestoreDisplayOrientationOnce(const char* reason) {
     g_displayRotatedByUs = (rc == 0) ? 0 : 1;
 }
 
+struct DualDisplayPlan {
+    bool    dualScreen;
+    bool    offscreen;
+    wchar_t mon1Dev[32];
+    wchar_t mon2Dev[32];
+    RECT    mon1Rect;
+    RECT    mon2Rect;
+};
+static DualDisplayPlan g_dualPlan = {};
+static volatile HWND   g_secondPortalHwndLive = nullptr;
+
+struct DualMonEnumCtx {
+    struct Entry {
+        wchar_t dev[32];
+        RECT    rc;
+        bool    primary;
+        bool    portrait;
+    } list[16];
+    int count;
+};
+
+static BOOL WINAPI EnumDualMonitorsCb(HMONITOR hm, HANDLE, RECT*, intptr_t ctxPtr) {
+    auto* ctx = (DualMonEnumCtx*)ctxPtr;
+    if (!ctx || ctx->count >= 16) return FALSE;
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return TRUE;
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof(dm);
+    RECT rc = mi.rcMonitor;
+    if (EnumDisplaySettingsW(mi.szDevice, (DWORD)-1, &dm) && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+        rc.left = dm.dmPositionX;
+        rc.top = dm.dmPositionY;
+        rc.right = dm.dmPositionX + (LONG)dm.dmPelsWidth;
+        rc.bottom = dm.dmPositionY + (LONG)dm.dmPelsHeight;
+    }
+    auto& e = ctx->list[ctx->count++];
+    CopyStrW(e.dev, 32, mi.szDevice);
+    e.rc = rc;
+    e.primary = (mi.dwFlags & 1u) != 0;
+    e.portrait = (rc.bottom - rc.top) > (rc.right - rc.left);
+    return TRUE;
+}
+
+static void ResolveDualDisplayPlan() {
+    memset(&g_dualPlan, 0, sizeof(g_dualPlan));
+    g_exoDualScreenActive = 0;
+    if (!g_ameCfg.dualSide) return;
+
+    if (g_ameCfg.monitorIndex <= 0 && !g_ameCfg.targetDisplay[0]) {
+        if (StrEqNoCaseW(g_ameCfg.secondDisplay, L"offscreen")) {
+            g_dualPlan.dualScreen = true;
+            g_dualPlan.offscreen = true;
+            CopyStrW(g_dualPlan.mon1Dev, 32, L"OFFSCREEN_1P");
+            CopyStrW(g_dualPlan.mon2Dev, 32, L"OFFSCREEN_2P");
+            g_dualPlan.mon1Rect = { -4200, 40, -4200 + 1080, 40 + 1920 };
+            g_dualPlan.mon2Rect = { -6400, 40, -6400 + 1080, 40 + 1920 };
+            g_exoDualScreenActive = 1;
+        }
+        return;
+    }
+    if (StrEqNoCaseW(g_ameCfg.secondDisplay, L"same") ||
+        StrEqNoCaseW(g_ameCfg.secondDisplay, L"none") ||
+        StrEqNoCaseW(g_ameCfg.secondDisplay, L"single")) {
+        return;
+    }
+
+    using EnumMonitors = BOOL (WINAPI*)(HANDLE, RECT*, BOOL (WINAPI*)(HMONITOR, HANDLE, RECT*, intptr_t), intptr_t);
+    auto enumerate = (EnumMonitors)GetProcAddress(GetModuleHandleW(L"user32.dll"), "EnumDisplayMonitors");
+    DualMonEnumCtx raw = {};
+    if (!enumerate || !enumerate(nullptr, nullptr, EnumDualMonitorsCb, (intptr_t)&raw) || raw.count < 2) return;
+
+    // Order primary first to match AmeLauncher TopologyProbe indexing.
+    DualMonEnumCtx ordered = {};
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < raw.count; i++) {
+            if (raw.list[i].primary == (pass == 0)) ordered.list[ordered.count++] = raw.list[i];
+        }
+    }
+
+    int idx1 = -1;
+    if (g_ameCfg.targetDisplay[0]) {
+        for (int i = 0; i < ordered.count; i++)
+            if (StrEqNoCaseW(ordered.list[i].dev, g_ameCfg.targetDisplay)) { idx1 = i; break; }
+    }
+    if (idx1 < 0) {
+        for (int i = 0; i < ordered.count; i++) if (ordered.list[i].portrait) { idx1 = i; break; }
+    }
+    if (idx1 < 0 && g_ameCfg.monitorIndex > 0 && g_ameCfg.monitorIndex <= ordered.count)
+        idx1 = g_ameCfg.monitorIndex - 1;
+    if (idx1 < 0) idx1 = 0;
+
+    int idx2 = -1;
+    if (g_ameCfg.secondDisplay[0]) {
+        for (int i = 0; i < ordered.count; i++)
+            if (i != idx1 && StrEqNoCaseW(ordered.list[i].dev, g_ameCfg.secondDisplay)) { idx2 = i; break; }
+    } else if (g_ameCfg.secondMonitorIndex > 0 && g_ameCfg.secondMonitorIndex <= ordered.count &&
+               (g_ameCfg.secondMonitorIndex - 1) != idx1) {
+        idx2 = g_ameCfg.secondMonitorIndex - 1;
+    } else {
+        for (int i = 0; i < ordered.count; i++)
+            if (i != idx1 && ordered.list[i].portrait) { idx2 = i; break; }
+        if (idx2 < 0) {
+            INT64 bestArea = -1;
+            for (int i = 0; i < ordered.count; i++) {
+                if (i == idx1) continue;
+                INT64 area = (INT64)(ordered.list[i].rc.right - ordered.list[i].rc.left) *
+                             (INT64)(ordered.list[i].rc.bottom - ordered.list[i].rc.top);
+                if (area > bestArea) { bestArea = area; idx2 = i; }
+            }
+        }
+    }
+    if (idx2 < 0 || idx2 == idx1) return;
+
+    g_dualPlan.dualScreen = true;
+    g_dualPlan.offscreen = false;
+    CopyStrW(g_dualPlan.mon1Dev, 32, ordered.list[idx1].dev);
+    CopyStrW(g_dualPlan.mon2Dev, 32, ordered.list[idx2].dev);
+    g_dualPlan.mon1Rect = ordered.list[idx1].rc;
+    g_dualPlan.mon2Rect = ordered.list[idx2].rc;
+    if (!g_cfg.targetDisplay[0]) CopyStrW(g_cfg.targetDisplay, 31, ordered.list[idx1].dev);
+    g_exoDualScreenActive = 1;
+}
+
+static void ComputeCabinetViewport(UINT dstW, UINT dstH, int sliceMode, UINT rotMode, D3D11_VIEWPORT& vp, bool& needsClear) {
+    if (sliceMode == 0 || dstW == 0 || dstH == 0) {
+        vp = { 0.0f, 0.0f, (float)dstW, (float)dstH, 0.0f, 1.0f };
+        needsClear = false;
+        return;
+    }
+    const bool rotated = (rotMode == DXGI_MODE_ROTATION_ROTATE90 || rotMode == DXGI_MODE_ROTATION_ROTATE270);
+    const UINT64 aspectW = rotated ? 16ULL : 9ULL;
+    const UINT64 aspectH = rotated ? 9ULL : 16ULL;
+    UINT vpW = dstW, vpH = dstH;
+    if ((UINT64)dstW * aspectH <= (UINT64)dstH * aspectW) {
+        vpW = dstW;
+        vpH = (UINT)(((UINT64)dstW * aspectH + aspectW / 2) / aspectW);
+        if (vpH > dstH) vpH = dstH;
+    } else {
+        vpH = dstH;
+        vpW = (UINT)(((UINT64)dstH * aspectW + aspectH / 2) / aspectH);
+        if (vpW > dstW) vpW = dstW;
+    }
+    UINT vpX = (dstW - vpW) / 2;
+    UINT vpY = (dstH - vpH) / 2;
+    vp = { (float)vpX, (float)vpY, (float)vpW, (float)vpH, 0.0f, 1.0f };
+    needsClear = (vpW < dstW || vpH < dstH);
+}
+
+struct PortalFingerSlot {
+    uint16_t id;
+    uint8_t  active;
+    uint8_t  player;
+    uint64_t mask;
+};
+static PortalFingerSlot g_portalFingers[16] = {};
+// The Unity, Singularity and 2P windows each pump on their own thread and share this table.
+// It has its own lock and never g_cs: the render thread holds g_cs across DXGI calls that may
+// SendMessage to exactly these windows. Masks are published under the lock, so two players
+// touching at once can never overwrite each other's newer state with an older one.
+static volatile LONG g_portalFingerLock = 0;
+
+static void PublishPortalFingersLocked() {
+    uint64_t combined[2] = {};
+    for (int i = 0; i < 16; i++) {
+        if (g_portalFingers[i].active && g_portalFingers[i].player < 2)
+            combined[g_portalFingers[i].player] |= g_portalFingers[i].mask;
+    }
+    AmePulseSetPortalTouch(0, combined[0]);
+    AmePulseSetPortalTouch(1, combined[1]);
+}
+
+static void LockPortalFingers() {
+    while (__atomic_exchange_n(&g_portalFingerLock, 1, __ATOMIC_ACQUIRE)) SwitchToThread();
+}
+
+static void UnlockPortalFingers() {
+    __atomic_store_n(&g_portalFingerLock, 0, __ATOMIC_RELEASE);
+}
+
+// A window that goes away takes its fingers with it (player < 0: every window).
+static void ClearPortalFingers(int player) {
+    LockPortalFingers();
+    for (int i = 0; i < 16; i++) {
+        if (player < 0 || g_portalFingers[i].player == (uint8_t)player) g_portalFingers[i].active = 0;
+    }
+    PublishPortalFingersLocked();
+    UnlockPortalFingers();
+}
+
+static bool HandlePortalPointerMsg(int player, HWND hwnd, UINT msg, uintptr_t wParam, intptr_t lParam, UINT rotMode) {
+    if (msg != WM_POINTERDOWN && msg != WM_POINTERUPDATE && msg != WM_POINTERUP &&
+        msg != WM_POINTERLEAVE && msg != WM_POINTERCAPTURECHANGED)
+        return false;
+    // Only two physical screens need the kernel: one Unity window (single player, or both players
+    // side by side) is projected from Unity's own touches in AmePulseBridge, exactly as before.
+    if (!g_ameCfg.pulsePolarTouch || !g_dualPlan.dualScreen) return false;
+
+    // A hovering pen or a pointer that left the window is not a press (POINTER_MESSAGE_FLAG_INCONTACT).
+    const bool inContact = ((((uint32_t)wParam) >> 16) & 0x4u) != 0;
+    const bool isUp = (msg == WM_POINTERUP || msg == WM_POINTERLEAVE || msg == WM_POINTERCAPTURECHANGED || !inContact);
+    const uint16_t pid = (uint16_t)(wParam & 0xFFFFu);
+    uint64_t zoneMask = 0ULL;
+    if (!isUp && hwnd) {
+        RECT wr = {};
+        if (GetWindowRect(hwnd, &wr) && wr.right > wr.left && wr.bottom > wr.top) {
+            const int sx = (int)(short)(lParam & 0xFFFFu);
+            const int sy = (int)(short)((lParam >> 16) & 0xFFFFu);
+            const float px = (float)(sx - wr.left);
+            const float py = (float)(sy - wr.top);
+            const UINT dstW = (UINT)(wr.right - wr.left);
+            const UINT dstH = (UINT)(wr.bottom - wr.top);
+            D3D11_VIEWPORT vp = {};
+            bool clear = false;
+            ComputeCabinetViewport(dstW, dstH, g_dualPlan.dualScreen ? (player ? 2 : 1) : 1, rotMode, vp, clear);
+            const float vw = vp.Width > 1.0f ? vp.Width : 1.0f;
+            const float vh = vp.Height > 1.0f ? vp.Height : 1.0f;
+            const float vx = (px - vp.TopLeftX) / vw;
+            const float vy = (py - vp.TopLeftY) / vh;
+            float ux = vx, uy = vy;
+            if (rotMode == DXGI_MODE_ROTATION_ROTATE270) { ux = vy; uy = 1.0f - vx; }
+            else if (rotMode == DXGI_MODE_ROTATION_ROTATE90) { ux = 1.0f - vy; uy = vx; }
+            // Bottom 9x9 square inside upright 9x16 cabinet: center=(0.5, 11.5/16), radius=(0.5, 4.5/16)
+            const float nx = (ux - 0.5f) / 0.5f;
+            const float ny = ((11.5f / 16.0f) - uy) / (4.5f / 16.0f);
+            zoneMask = AmePulseProjectPolarImpl(nx, ny);
+        }
+    }
+
+    LockPortalFingers();
+    int slot = -1, freeSlot = -1;
+    for (int i = 0; i < 16; i++) {
+        if (g_portalFingers[i].active && g_portalFingers[i].id == pid) { slot = i; break; }
+        if (!g_portalFingers[i].active && freeSlot < 0) freeSlot = i;
+    }
+    if (isUp) {
+        if (slot >= 0) g_portalFingers[slot].active = 0;
+    } else {
+        int use = slot >= 0 ? slot : (freeSlot >= 0 ? freeSlot : 0);
+        g_portalFingers[use].id = pid;
+        g_portalFingers[use].active = 1;
+        g_portalFingers[use].player = (uint8_t)(player ? 1 : 0);
+        g_portalFingers[use].mask = zoneMask;
+    }
+    PublishPortalFingersLocked();
+    UnlockPortalFingers();
+    return true;
+}
+
 static intptr_t WINAPI UnityShieldWndProc(HWND hwnd, UINT msg, uintptr_t wParam, intptr_t lParam) {
+    HandlePortalPointerMsg(0, hwnd, msg, wParam, lParam, DXGI_MODE_ROTATION_IDENTITY);
+    if (g_dualPlan.dualScreen && msg == WM_GETMINMAXINFO && lParam) {
+        auto* mmi = (MINMAXINFO*)lParam;
+        mmi->ptMaxSize.x = 16384;
+        mmi->ptMaxSize.y = 16384;
+        mmi->ptMaxTrackSize.x = 16384;
+        mmi->ptMaxTrackSize.y = 16384;
+        return 0;
+    }
     bool shouldRaisePortal = false;
+    if (g_dualCanvasLocked) {
+        if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) return 0;
+        if (msg == WM_SIZE || msg == WM_WINDOWPOSCHANGED) {
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+    }
     if (g_shieldActive) {
         if (msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED) {
             return 0; // Block OS display-change cascades while running rot=1 Singularity portal
@@ -563,6 +830,7 @@ static void LoadConfigAndOpenLog() {
     g_cfg.selfHealW      = g_ameCfg.selfHealW;
     g_cfg.selfHealH      = g_ameCfg.selfHealH;
     g_cfg.selfHealHz     = g_ameCfg.selfHealHz ? g_ameCfg.selfHealHz : 60;
+    ResolveDualDisplayPlan();
 
     // Wire unified PULSE settings & custom rules straight from config/ame.json
     AmePulseConfigure(
@@ -570,6 +838,7 @@ static void LoadConfigAndOpenLog() {
         g_ameCfg.pulsePolarTouch ? TRUE : FALSE,
         g_ameCfg.pulseSerialTouchPort, g_ameCfg.pulseSerialTouchBaud,
         g_ameCfg.pulseSerialLedPort, g_ameCfg.pulseSerialLedBaud);
+    AmePulseSetPlayers(g_ameCfg.dualSide ? 2u : 1u);
     if (g_ameCfg.customRuleCount > 0) {
         AmePulseSetCustomRules(g_ameCfg.customRules, (int)g_ameCfg.customRuleCount);
     }
@@ -609,6 +878,16 @@ static void LoadConfigAndOpenLog() {
                   g_cfg.jitMarginMs, g_cfg.rotateFlip180 ? 1 : 0, g_cfg.rtBoost ? 1 : 0,
                   (int)g_cfg.audioMode, g_cfg.audioBufferMs);
         LogRaw(msg);
+        if (g_ameCfg.dualSide) {
+            char d1[32], d2[32];
+            WideToAscii(g_dualPlan.mon1Dev, d1, sizeof(d1));
+            WideToAscii(g_dualPlan.mon2Dev, d2, sizeof(d2));
+            wsprintfA(msg, "DualDisplay: dualSide=1 dualScreen=%d offscreen=%d mon1=%s[%d,%d,%d,%d] mon2=%s[%d,%d,%d,%d]",
+                      g_dualPlan.dualScreen ? 1 : 0, g_dualPlan.offscreen ? 1 : 0,
+                      d1, g_dualPlan.mon1Rect.left, g_dualPlan.mon1Rect.top, g_dualPlan.mon1Rect.right, g_dualPlan.mon1Rect.bottom,
+                      d2, g_dualPlan.mon2Rect.left, g_dualPlan.mon2Rect.top, g_dualPlan.mon2Rect.right, g_dualPlan.mon2Rect.bottom);
+            LogRaw(msg);
+        }
         ApplyProcessRtBoost();
 
         // Arm Layer-1 Pure COM-Boundary WASAPI Audio Exoskeleton (zero C# / zero MelonLoader!)
@@ -794,38 +1073,64 @@ static UINT DetectMonitorDxgiRotation(HWND hwnd, wchar_t* outDevName, size_t dev
 }
 
 // ----------------------------------------------------------------------------
-// Lossless Integer-Texel Rotation Shaders (0.08ms on RTX 5060)
+// Lossless Integer-Texel + Dual-Slice Aspect-Clean Blit Shaders (0.08ms on GPU)
 // ----------------------------------------------------------------------------
 static const char kRotateHlsl[] =
     "Texture2D<float4> gSrc : register(t0);\n"
-    "float4 VSMain(uint id : SV_VertexID) : SV_Position {\n"
+    "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "VSOut VSMain(uint id : SV_VertexID) {\n"
+    "    VSOut o;\n"
     "    float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 0) ? 3.0 : -1.0);\n"
-    "    return float4(p, 0.0, 1.0);\n"
+    "    o.pos = float4(p, 0.0, 1.0);\n"
+    "    o.uv  = float2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);\n"
+    "    return o;\n"
     "}\n"
-    "float4 PSMain270(float4 pos : SV_Position) : SV_Target {\n"
+    "float4 SampleClean(float2 uv) {\n"
     "    uint w, h;\n"
     "    gSrc.GetDimensions(w, h);\n"
-    "    int2 dst = int2(pos.xy);\n"
-    "    int srcX = dst.y;\n"
-    "    int srcY = int(h) - 1 - dst.x;\n"
-    "    return gSrc.Load(int3(srcX, srcY, 0));\n"
+    "    float2 tc = uv * float2(w, h) - 0.5;\n"
+    "    float2 fl = floor(tc);\n"
+    "    float2 f  = tc - fl;\n"
+    "    int2 mx   = int2(int(w) - 1, int(h) - 1);\n"
+    "    int2 i0   = clamp(int2(fl), int2(0, 0), mx);\n"
+    "    int2 i1   = min(i0 + int2(1, 1), mx);\n"
+    "    float4 c00 = gSrc.Load(int3(i0.x, i0.y, 0));\n"
+    "    float4 c10 = gSrc.Load(int3(i1.x, i0.y, 0));\n"
+    "    float4 c01 = gSrc.Load(int3(i0.x, i1.y, 0));\n"
+    "    float4 c11 = gSrc.Load(int3(i1.x, i1.y, 0));\n"
+    "    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);\n"
     "}\n"
-    "float4 PSMain90(float4 pos : SV_Position) : SV_Target {\n"
-    "    uint w, h;\n"
-    "    gSrc.GetDimensions(w, h);\n"
-    "    int2 dst = int2(pos.xy);\n"
-    "    int srcX = int(w) - 1 - dst.y;\n"
-    "    int srcY = dst.x;\n"
-    "    return gSrc.Load(int3(srcX, srcY, 0));\n"
-    "}\n";
+    "float4 PSMain270(VSOut i) : SV_Target {\n"
+    "    uint w, h; gSrc.GetDimensions(w, h);\n"
+    "    int2 dst = int2(i.pos.xy);\n"
+    "    return gSrc.Load(int3(dst.y, int(h) - 1 - dst.x, 0));\n"
+    "}\n"
+    "float4 PSMain90(VSOut i) : SV_Target {\n"
+    "    uint w, h; gSrc.GetDimensions(w, h);\n"
+    "    int2 dst = int2(i.pos.xy);\n"
+    "    return gSrc.Load(int3(int(w) - 1 - dst.y, dst.x, 0));\n"
+    "}\n"
+    "float4 PSLeft0(VSOut i)   : SV_Target { return SampleClean(float2(i.uv.x * 0.5, i.uv.y)); }\n"
+    "float4 PSLeft270(VSOut i) : SV_Target { return SampleClean(float2(i.uv.y * 0.5, 1.0 - i.uv.x)); }\n"
+    "float4 PSLeft90(VSOut i)  : SV_Target { return SampleClean(float2((1.0 - i.uv.y) * 0.5, i.uv.x)); }\n"
+    "float4 PSRight0(VSOut i)  : SV_Target { return SampleClean(float2(0.5 + i.uv.x * 0.5, i.uv.y)); }\n";
+
+struct SliceShaderBank {
+    IUnknownExact* psLeft0;
+    IUnknownExact* psLeft90;
+    IUnknownExact* psLeft270;
+    IUnknownExact* psRight0;
+};
 
 static bool CompileRotateShaders(
     IUnknownExact* d3dDev,
     IUnknownExact** outVS,
     IUnknownExact** outPS90,
-    IUnknownExact** outPS270)
+    IUnknownExact** outPS270,
+    SliceShaderBank* outSlice = nullptr)
 {
     *outVS = *outPS90 = *outPS270 = nullptr;
+    if (outSlice) memset(outSlice, 0, sizeof(*outSlice));
     static PFN_D3DCompile fnCompile = nullptr;
     if (!fnCompile) {
         HMODULE hComp = LoadLibraryW(L"d3dcompiler_47.dll");
@@ -834,32 +1139,48 @@ static bool CompileRotateShaders(
     if (!fnCompile) { LogRaw("RotateShaders: d3dcompiler_47.dll unavailable."); return false; }
 
     SIZE_T srcLen = sizeof(kRotateHlsl) - 1;
-    ID3DBlob *vsBlob = nullptr, *ps90Blob = nullptr, *ps270Blob = nullptr, *errBlob = nullptr;
-    HRESULT hr1 = fnCompile(kRotateHlsl, srcLen, "SinmaiRot.hlsl", nullptr, nullptr, "VSMain",    "vs_4_0", 0, 0, &vsBlob,    &errBlob);
-    if (errBlob) { errBlob->Release(); errBlob = nullptr; }
-    HRESULT hr2 = fnCompile(kRotateHlsl, srcLen, "SinmaiRot.hlsl", nullptr, nullptr, "PSMain90",  "ps_4_0", 0, 0, &ps90Blob,  &errBlob);
-    if (errBlob) { errBlob->Release(); errBlob = nullptr; }
-    HRESULT hr3 = fnCompile(kRotateHlsl, srcLen, "SinmaiRot.hlsl", nullptr, nullptr, "PSMain270", "ps_4_0", 0, 0, &ps270Blob, &errBlob);
+    auto compilePS = [&](const char* entry, IUnknownExact** outPS) -> bool {
+        ID3DBlob *blob = nullptr, *err = nullptr;
+        HRESULT hr = fnCompile(kRotateHlsl, srcLen, "SinmaiRot.hlsl", nullptr, nullptr, entry, "ps_4_0", 0, 0, &blob, &err);
+        if (err) err->Release();
+        bool ok = false;
+        if (SUCCEEDED(hr) && blob) {
+            auto fnCreatePS = (PFN_D3D11CreatePS)GetVTable(d3dDev)[15];
+            ok = SUCCEEDED(fnCreatePS(d3dDev, blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, outPS)) && *outPS;
+        }
+        if (blob) blob->Release();
+        return ok;
+    };
+
+    ID3DBlob *vsBlob = nullptr, *errBlob = nullptr;
+    HRESULT hr1 = fnCompile(kRotateHlsl, srcLen, "SinmaiRot.hlsl", nullptr, nullptr, "VSMain", "vs_4_0", 0, 0, &vsBlob, &errBlob);
     if (errBlob) { errBlob->Release(); errBlob = nullptr; }
 
     bool ok = false;
-    if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && SUCCEEDED(hr3) && vsBlob && ps90Blob && ps270Blob) {
+    if (SUCCEEDED(hr1) && vsBlob) {
         auto fnCreateVS = (PFN_D3D11CreateVS)GetVTable(d3dDev)[12];
-        auto fnCreatePS = (PFN_D3D11CreatePS)GetVTable(d3dDev)[15];
-        if (SUCCEEDED(fnCreateVS(d3dDev, vsBlob->GetBufferPointer(),    vsBlob->GetBufferSize(),    nullptr, outVS)) &&
-            SUCCEEDED(fnCreatePS(d3dDev, ps90Blob->GetBufferPointer(),  ps90Blob->GetBufferSize(),  nullptr, outPS90)) &&
-            SUCCEEDED(fnCreatePS(d3dDev, ps270Blob->GetBufferPointer(), ps270Blob->GetBufferSize(), nullptr, outPS270))) {
-            ok = true;
+        ok = SUCCEEDED(fnCreateVS(d3dDev, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, outVS)) && *outVS &&
+             compilePS("PSMain90", outPS90) &&
+             compilePS("PSMain270", outPS270);
+        if (ok && outSlice) {
+            ok = compilePS("PSLeft0", &outSlice->psLeft0) &&
+                 compilePS("PSLeft90", &outSlice->psLeft90) &&
+                 compilePS("PSLeft270", &outSlice->psLeft270) &&
+                 compilePS("PSRight0", &outSlice->psRight0);
         }
     }
-    if (vsBlob)    vsBlob->Release();
-    if (ps90Blob)  ps90Blob->Release();
-    if (ps270Blob) ps270Blob->Release();
+    if (vsBlob) vsBlob->Release();
 
     if (!ok) {
         if (*outVS)    { (*outVS)->Release();    *outVS = nullptr; }
         if (*outPS90)  { (*outPS90)->Release();  *outPS90 = nullptr; }
         if (*outPS270) { (*outPS270)->Release(); *outPS270 = nullptr; }
+        if (outSlice) {
+            if (outSlice->psLeft0)   { outSlice->psLeft0->Release();   outSlice->psLeft0 = nullptr; }
+            if (outSlice->psLeft90)  { outSlice->psLeft90->Release();  outSlice->psLeft90 = nullptr; }
+            if (outSlice->psLeft270) { outSlice->psLeft270->Release(); outSlice->psLeft270 = nullptr; }
+            if (outSlice->psRight0)  { outSlice->psRight0->Release();  outSlice->psRight0 = nullptr; }
+        }
         LogRaw("RotateShaders: compile or CreateShader failed.");
     }
     return ok;
@@ -958,8 +1279,13 @@ static void EnsurePortalAboveUnity(HWND hwnd, bool forceRaise) {
 
 static void RevalidatePortal(HWND hwnd);
 
+static UINT g_portalLiveOrigRot = DXGI_MODE_ROTATION_ROTATE270;
+
 static intptr_t WINAPI PortalWndProc(HWND hwnd, UINT msg, uintptr_t wParam, intptr_t lParam) {
+    // Taken touches stop here: DefWindowProc would promote them to mouse clicks and press-and-hold right clicks.
+    if (HandlePortalPointerMsg(0, hwnd, msg, wParam, lParam, g_portalLiveOrigRot)) return 0;
     if (msg == WM_APP_PORTAL_QUIT || msg == WM_CLOSE) {
+        if (msg == WM_CLOSE && g_portalForwardUnity) PostMessageW(g_portalForwardUnity, WM_CLOSE, 0, 0);
         PostQuitMessage(0); // worker restores the mode before relinquishing the surface
         return 0;
     }
@@ -1261,20 +1587,22 @@ static DWORD WINAPI SingularityPortalThreadProc(void* lpParam) {
     g_shieldTransitioning = 0;
     if (ready && !p->cancelReq) {
         g_portalForwardUnity = p->unityHwnd;
+        g_portalLiveOrigRot = p->origRot;
         g_portalMissingSince=0;
         g_portalHwndLive = hwnd;
         SetTimer(hwnd, 1, 1000, nullptr);
         p->portalHwnd = hwnd;
-        __atomic_store_n(&p->wndReady, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&p->wndReady, 1, __ATOMIC_SEQ_CST);
         AuditDesktopOverlaps(hwnd, "SingularityPortal");
         WIN32_MSG msg;
-        while (!p->cancelReq && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        while (!__atomic_load_n(&p->cancelReq, __ATOMIC_SEQ_CST) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
     RestoreDisplayOrientationOnce(ready ? "PortalClosed" : "PortalInitFail");
     if (hwnd && (!ready || g_portalHwndLive == hwnd || !p->portalHwnd)) DestroyWindow(hwnd);
+    if (g_dualPlan.dualScreen) ClearPortalFingers(0);   // a finger resting on the portal never gets its WM_POINTERUP now
     g_portalForwardUnity = nullptr;
     __atomic_store_n(&p->wndReady, -1, __ATOMIC_RELEASE);
     ReleasePortalParams(p);
@@ -1293,6 +1621,111 @@ struct AmePortalOcclusion {
         return !posted;
     }
 };
+
+// ----------------------------------------------------------------------------
+// Dedicated Dual-Screen 2P Portal Thread (pure Win32 UI owner for Monitor 2)
+// ----------------------------------------------------------------------------
+struct DualSecondThreadParams {
+    HWND          unityHwnd;
+    RECT          targetRect;
+    bool          offscreen;
+    volatile LONG wndReady;     // 0=init, 1=ready, -1=failed
+    volatile LONG cancelReq;    // 1=teardown requested
+    volatile LONG refCount;     // 2: swapchain + worker thread
+    HWND          portalHwnd;
+    UINT          portalW;
+    UINT          portalH;
+};
+
+static void ReleaseDualSecondParams(DualSecondThreadParams* p) {
+    if (!p) return;
+    if (__sync_sub_and_fetch(&p->refCount, 1) == 0) delete p;
+}
+
+static HWND g_secondForwardUnity = nullptr;
+
+static intptr_t WINAPI DualSecondWndProc(HWND hwnd, UINT msg, uintptr_t wParam, intptr_t lParam) {
+    if (HandlePortalPointerMsg(1, hwnd, msg, wParam, lParam, DXGI_MODE_ROTATION_IDENTITY)) return 0;
+    if (msg == WM_GETMINMAXINFO && lParam) {
+        auto* mmi = (MINMAXINFO*)lParam;
+        mmi->ptMaxSize.x = 16384;
+        mmi->ptMaxSize.y = 16384;
+        mmi->ptMaxTrackSize.x = 16384;
+        mmi->ptMaxTrackSize.y = 16384;
+        return 0;
+    }
+    if (msg == WM_APP_PORTAL_QUIT) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    if (msg == WM_CLOSE) {
+        if (g_secondForwardUnity) PostMessageW(g_secondForwardUnity, WM_CLOSE, 0, 0);
+        PostQuitMessage(0);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        g_secondPortalHwndLive = nullptr;
+        PostQuitMessage(0);
+        return 0;
+    }
+    if ((msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR) && g_secondForwardUnity) {
+        PostMessageW(g_secondForwardUnity, msg, wParam, lParam);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static DWORD WINAPI DualSecondPortalThreadProc(void* lpParam) {
+    auto* p = (DualSecondThreadParams*)lpParam;
+    if (!p) return 1;
+    using StockProc = HANDLE (WINAPI*)(int);
+    auto stock = (StockProc)GetProcAddress(GetModuleHandleW(L"gdi32.dll"), "GetStockObject");
+    HWND hwnd = nullptr;
+    if (!p->cancelReq && stock) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DualSecondWndProc;
+        wc.hInstance = g_hSelf;
+        wc.hbrBackground = stock(4 /* BLACK_BRUSH */);
+        wc.lpszClassName = L"SinmaiDualSecondPortalClass";
+        if (wc.hbrBackground && (RegisterClassExW(&wc) || GetLastError() == 1410)) {
+            const RECT& r = p->targetRect;
+            int w = (int)(r.right - r.left), h = (int)(r.bottom - r.top);
+            DWORD exStyle = WS_EX_NOACTIVATE | (p->offscreen ? 0u : WS_EX_TOPMOST);
+            hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"AmeLauncher - 2P",
+                                   0x80000000u /* WS_POPUP */, r.left, r.top, w, h,
+                                   nullptr, nullptr, g_hSelf, nullptr);
+            if (hwnd) {
+                ShowWindow(hwnd, 4 /* SW_SHOWNOACTIVATE */);
+                SetWindowPos(hwnd, p->offscreen ? nullptr : (HWND)(intptr_t)-1,
+                             r.left, r.top, w, h, SWP_NOACTIVATE | 0x0040u /* SHOWWINDOW */);
+                UpdateWindow(hwnd);
+                p->portalW = (UINT)w;
+                p->portalH = (UINT)h;
+            }
+        }
+    }
+    if (hwnd && !p->cancelReq) {
+        g_secondForwardUnity = p->unityHwnd;
+        g_secondPortalHwndLive = hwnd;
+        p->portalHwnd = hwnd;
+        __atomic_store_n(&p->wndReady, 1, __ATOMIC_SEQ_CST);
+        WIN32_MSG msg;
+        while (!__atomic_load_n(&p->cancelReq, __ATOMIC_SEQ_CST) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (hwnd) DestroyWindow(hwnd);
+    g_secondPortalHwndLive = nullptr;
+    g_secondForwardUnity = nullptr;
+    ClearPortalFingers(1);
+    // Also after WM_CLOSE/WM_DESTROY: the render thread then releases the 2P swap chain instead of
+    // presenting into a window that no longer exists.
+    __atomic_store_n(&p->wndReady, -1, __ATOMIC_SEQ_CST);
+    ReleaseDualSecondParams(p);
+    return 0;
+}
 
 // ----------------------------------------------------------------------------
 // ShadowFlipSwapChain: Project Singularity v4.0
@@ -1395,13 +1828,16 @@ public:
     ~ShadowFlipSwapChain() {
         EnterCriticalSection(&m_lock);
         m_metrics.release();
+        TeardownDualSecondPortal();
         TeardownSingularityPortal();
+        g_dualCanvasLocked = 0;
         AtomicDec(&g_exoVideoActive);
         CloseKmtAdapter();
         if (m_cachedBackRtv) { m_cachedBackRtv->Release(); m_cachedBackRtv = nullptr; }
         if (m_shadowSrv)     { m_shadowSrv->Release();     m_shadowSrv = nullptr; }
         if (m_resolveTex)    { m_resolveTex->Release();    m_resolveTex = nullptr; }
         if (m_shadowTex)     { m_shadowTex->Release();     m_shadowTex = nullptr; }
+        ReleaseSliceShaders();
         if (m_rotPS270)      { m_rotPS270->Release();      m_rotPS270 = nullptr; }
         if (m_rotPS90)       { m_rotPS90->Release();       m_rotPS90 = nullptr; }
         if (m_rotVS)         { m_rotVS->Release();         m_rotVS = nullptr; }
@@ -1485,6 +1921,23 @@ public:
                   BufferCount, Width, Height, FormatName(NewFormat), NewFormat, SwapChainFlags, m_portalActive ? 1 : 0);
         LogRaw(msg);
 
+        // Dual-screen canvas lock: keep m_shadowTex at its locked 9:8 canvas once armed, while resizing m_real to Monitor 1's window!
+        if (g_dualPlan.dualScreen && g_dualCanvasLocked &&
+            (Width != m_origDesc.BufferDesc.Width || Height != m_origDesc.BufferDesc.Height)) {
+            if (Width >= 64 && Height >= 64 && (Width != m_swapW || Height != m_swapH)) {
+                if (m_cachedBackRtv) { m_cachedBackRtv->Release(); m_cachedBackRtv = nullptr; }
+                UINT rf = (m_useWaitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u) |
+                          (m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+                if (SUCCEEDED(m_real->ResizeBuffers((UINT)g_cfg.bufferCount, Width, Height, m_realFormat, rf))) {
+                    m_swapW = Width;
+                    m_swapH = Height;
+                    RebuildCachedBackRtv();
+                }
+            }
+            LeaveCriticalSection(&m_lock);
+            return S_OK;
+        }
+
         // Generic resolution-agnostic Singularity shield: ignore swapped landscape (HxW) or 0x0 auto-resize while Portal is live!
         if ((g_shieldActive || m_portalActive) &&
             ((Width == m_origDesc.BufferDesc.Height && Height == m_origDesc.BufferDesc.Width) ||
@@ -1545,7 +1998,14 @@ public:
     HRESULT WINAPI GetLastPresentCount(UINT* pLastPresentCount) override { return (m_portalActive && m_portalSc) ? m_portalSc->GetLastPresentCount(pLastPresentCount) : m_real->GetLastPresentCount(pLastPresentCount); }
 
     // ---- IDXGISwapChain1..3 ----
-    HRESULT WINAPI GetDesc1(DXGI_SWAP_CHAIN_DESC1* pDesc) override { return m_real->GetDesc1(pDesc); }
+    HRESULT WINAPI GetDesc1(DXGI_SWAP_CHAIN_DESC1* pDesc) override {
+        HRESULT hr = m_real->GetDesc1(pDesc);
+        if (SUCCEEDED(hr) && pDesc && g_dualPlan.dualScreen && g_dualCanvasLocked) {
+            pDesc->Width = m_origDesc.BufferDesc.Width;
+            pDesc->Height = m_origDesc.BufferDesc.Height;
+        }
+        return hr;
+    }
     HRESULT WINAPI GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pDesc) override { return m_real->GetFullscreenDesc(pDesc); }
     HRESULT WINAPI GetHwnd(HWND* pHwnd) override { return m_real->GetHwnd(pHwnd); }
     HRESULT WINAPI GetCoreWindow(REFIID refiid, void** ppUnk) override { return m_real->GetCoreWindow(refiid, ppUnk); }
@@ -1572,6 +2032,145 @@ public:
     }
 
 private:
+    void ReleaseSliceShaders() {
+        if (m_sliceShaders.psLeft0)   { m_sliceShaders.psLeft0->Release();   m_sliceShaders.psLeft0 = nullptr; }
+        if (m_sliceShaders.psLeft90)  { m_sliceShaders.psLeft90->Release();  m_sliceShaders.psLeft90 = nullptr; }
+        if (m_sliceShaders.psLeft270) { m_sliceShaders.psLeft270->Release(); m_sliceShaders.psLeft270 = nullptr; }
+        if (m_sliceShaders.psRight0)  { m_sliceShaders.psRight0->Release();  m_sliceShaders.psRight0 = nullptr; }
+    }
+
+    bool EnsureBlitShaders() {
+        if (m_rotVS && (!g_dualPlan.dualScreen || m_sliceShaders.psLeft0)) return true;
+        ReleaseSliceShaders();
+        if (m_rotPS270) { m_rotPS270->Release(); m_rotPS270 = nullptr; }
+        if (m_rotPS90)  { m_rotPS90->Release();  m_rotPS90 = nullptr; }
+        if (m_rotVS)    { m_rotVS->Release();    m_rotVS = nullptr; }
+        return CompileRotateShaders(m_device, &m_rotVS, &m_rotPS90, &m_rotPS270,
+                                    g_dualPlan.dualScreen ? &m_sliceShaders : nullptr);
+    }
+
+    void TeardownDualSecondPortal() {
+        m_secondActive = false;
+        m_secondTearing = false;
+        if (m_secondRtv) { m_secondRtv->Release(); m_secondRtv = nullptr; }
+        if (m_secondSc)  { m_secondSc->Release();  m_secondSc = nullptr; }
+        if (m_secondParams) {
+            // Store-then-load on both sides (see DualSecondPortalThreadProc): with seq_cst either the
+            // worker sees the cancel before it blocks in GetMessageW, or we see it ready and post.
+            __atomic_store_n(&m_secondParams->cancelReq, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&m_secondParams->wndReady, __ATOMIC_SEQ_CST) == 1 && m_secondParams->portalHwnd) {
+                PostMessageW(m_secondParams->portalHwnd, WM_APP_PORTAL_QUIT, 0, 0);
+            }
+        }
+        if (m_secondThread) {
+            WaitForSingleObjectEx(m_secondThread, 2000, FALSE);
+            CloseHandle(m_secondThread);
+            m_secondThread = nullptr;
+        }
+        if (m_secondParams) { ReleaseDualSecondParams(m_secondParams); m_secondParams = nullptr; }
+        ClearPortalFingers(1);
+    }
+
+    void MaybeLaunchDualSecondPortal() {
+        if (m_secondLaunched || !g_dualPlan.dualScreen || !g_isSinmaiExe || m_frameCount < 3) return;
+        if (!EnsureBlitShaders() || !m_shadowSrv) return;
+        m_secondLaunched = true;
+        m_secondParams = new DualSecondThreadParams();
+        m_secondParams->unityHwnd = m_origDesc.OutputWindow;
+        m_secondParams->targetRect = g_dualPlan.mon2Rect;
+        m_secondParams->offscreen = g_dualPlan.offscreen;
+        m_secondParams->wndReady = 0;
+        m_secondParams->cancelReq = 0;
+        m_secondParams->refCount = 2;
+        DWORD tid = 0;
+        m_secondThread = CreateThread(nullptr, 0, DualSecondPortalThreadProc, m_secondParams, 0, &tid);
+        if (!m_secondThread) {
+            delete m_secondParams;
+            m_secondParams = nullptr;
+            LogRaw("DualDisplay: CreateThread for 2P portal failed");
+        }
+    }
+
+    void MaybeFinalizeDualSecondSwapChain() {
+        if (!m_secondParams) return;
+        LONG st = __atomic_load_n(&m_secondParams->wndReady, __ATOMIC_ACQUIRE);
+        if (st == 0 || (st == 1 && m_secondActive)) return;
+        if (st < 0) { TeardownDualSecondPortal(); return; }
+
+        IUnknownExact *dxgiDev = nullptr, *adapter = nullptr, *fac2 = nullptr;
+        if (FAILED(m_device->QueryInterface(IID_IDXGIDevice, (void**)&dxgiDev)) || !dxgiDev) {
+            TeardownDualSecondPortal(); return;
+        }
+        typedef HRESULT (WINAPI* PFN_GetAdapter)(void*, IUnknownExact**);
+        typedef HRESULT (WINAPI* PFN_GetParent)(void*, REFIID, void**);
+        if (SUCCEEDED(((PFN_GetAdapter)GetVTable(dxgiDev)[7])(dxgiDev, &adapter)) && adapter) {
+            ((PFN_GetParent)GetVTable(adapter)[6])(adapter, IID_IDXGIFactory2, (void**)&fac2);
+            adapter->Release();
+        }
+        dxgiDev->Release();
+        if (!fac2) { TeardownDualSecondPortal(); return; }
+
+        DXGI_SWAP_CHAIN_DESC1 d1 = {};
+        d1.Width = m_secondParams->portalW;
+        d1.Height = m_secondParams->portalH;
+        d1.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d1.SampleDesc.Count = 1;
+        d1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        d1.BufferCount = (UINT)g_cfg.bufferCount;
+        d1.Scaling = DXGI_SCALING_NONE;
+        d1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        d1.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        m_secondTearing = m_tearingSupported;
+        d1.Flags = m_secondTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+
+        PFN_CreateSwapChainForHwnd fnCreateHwnd = g_origCreateSwapChainForHwnd
+            ? g_origCreateSwapChainForHwnd : (PFN_CreateSwapChainForHwnd)GetVTable(fac2)[15];
+        EnterCriticalSection(&g_cs);
+        g_inOurCreateTid = GetCurrentThreadId();
+        HRESULT hr = fnCreateHwnd(fac2, m_device, m_secondParams->portalHwnd, &d1, nullptr, nullptr, &m_secondSc);
+        if (FAILED(hr) && m_secondTearing) {
+            if (m_secondSc) { m_secondSc->Release(); m_secondSc = nullptr; }
+            m_secondTearing = false;
+            d1.Flags = 0u;
+            hr = fnCreateHwnd(fac2, m_device, m_secondParams->portalHwnd, &d1, nullptr, nullptr, &m_secondSc);
+        }
+        g_inOurCreateTid = 0;
+        LeaveCriticalSection(&g_cs);
+        fac2->Release();
+        if (FAILED(hr) || !m_secondSc) { TeardownDualSecondPortal(); return; }
+
+        // No frame-latency call here: without FRAME_LATENCY_WAITABLE_OBJECT, IDXGISwapChain2::SetMaximumFrameLatency
+        // is an invalid call. 2P never waits anyway: Present(0[, ALLOW_TEARING]) on FLIP_DISCARD.
+        IUnknownExact* back0 = nullptr;
+        if (SUCCEEDED(m_secondSc->GetBuffer(0, IID_ID3D11Texture2D, (void**)&back0)) && back0) {
+            ((PFN_D3D11CreateRTV)GetVTable(m_device)[9])(m_device, back0, nullptr, &m_secondRtv);
+            back0->Release();
+        }
+        if (!m_secondRtv) { TeardownDualSecondPortal(); return; }
+        m_secondActive = true;
+        char d2[32], msg[220];
+        WideToAscii(g_dualPlan.mon2Dev, d2, sizeof(d2));
+        wsprintfA(msg, ">>> DUAL-SCREEN 2P PORTAL ACTIVE! dev=%s (%ux%u) FLIP_DISCARD tear=%d offscreen=%d <<<",
+                  d2, d1.Width, d1.Height, m_secondTearing ? 1 : 0, g_dualPlan.offscreen ? 1 : 0);
+        LogRaw(msg);
+    }
+
+    void EnsureDualMon1BackbufferMatchesClient() {
+        if (!g_dualPlan.dualScreen || !g_dualCanvasLocked || m_portalActive || !m_origDesc.OutputWindow) return;
+        RECT cr = {};
+        if (!GetClientRect(m_origDesc.OutputWindow, &cr)) return;
+        UINT cw = (UINT)(cr.right - cr.left), ch = (UINT)(cr.bottom - cr.top);
+        if (cw < 64 || ch < 64 || (cw == m_swapW && ch == m_swapH)) return;
+        if (m_cachedBackRtv) { m_cachedBackRtv->Release(); m_cachedBackRtv = nullptr; }
+        UINT rf = (m_useWaitable ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u) |
+                  (m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+        if (SUCCEEDED(m_real->ResizeBuffers((UINT)g_cfg.bufferCount, cw, ch, m_realFormat, rf))) {
+            m_swapW = cw;
+            m_swapH = ch;
+            RebuildCachedBackRtv();
+        }
+    }
+
     void TeardownSingularityPortal(const char* reason = "SwapChainDestroy") {
         if (m_portalActive) {
             m_refreshTrace.reset();
@@ -1587,8 +2186,8 @@ private:
         if (m_portalRtv)      { m_portalRtv->Release();        m_portalRtv = nullptr; }
         if (m_portalSc)       { m_portalSc->Release();         m_portalSc = nullptr; }
         if (m_portalParams) {
-            __atomic_store_n(&m_portalParams->cancelReq, 1, __ATOMIC_RELEASE);
-            if (__atomic_load_n(&m_portalParams->wndReady, __ATOMIC_ACQUIRE) == 1 && m_portalParams->portalHwnd) {
+            __atomic_store_n(&m_portalParams->cancelReq, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&m_portalParams->wndReady, __ATOMIC_SEQ_CST) == 1 && m_portalParams->portalHwnd) {
                 PostMessageW(m_portalParams->portalHwnd, WM_APP_PORTAL_QUIT, 0, 0);
             }
         }
@@ -1599,7 +2198,10 @@ private:
         }
         if (m_portalParams) { ReleasePortalParams(m_portalParams); m_portalParams = nullptr; }
         RestoreDisplayOrientationOnce(reason);
-        RemoveUnityShield();
+        // Two screens: the shield was installed with the swap chain, not by the portal, and still
+        // carries 1P touch, the canvas lock and the 9:8 size limits. A portal that could not start
+        // (e.g. 2P sits right next to the portrait 1P) or has ended must not take it along.
+        if (!g_dualPlan.dualScreen) RemoveUnityShield();
     }
 
     void MaybeLaunchSingularityPortal() {
@@ -1638,7 +2240,7 @@ private:
         RefreshKmtMonitorBinding(m_origDesc.OutputWindow, true);
 
         // Compile 0.08ms lossless integer-texel rotation shaders BEFORE unrotating!
-        if (!m_rotVS && !CompileRotateShaders(m_device, &m_rotVS, &m_rotPS90, &m_rotPS270)) {
+        if (!EnsureBlitShaders()) {
             LogRaw("Singularity: rotation shader compile failed -> aborting portal");
             return;
         }
@@ -1902,8 +2504,15 @@ private:
         return hr;
     }
 
-    void BlitRotatedToRtv(IUnknownExact* targetRtv, UINT dstW, UINT dstH, UINT rotMode) {
-        if (!targetRtv || !m_shadowSrv || !m_rotVS || !m_rotPS90 || !m_rotPS270) return;
+    void BlitRotatedToRtv(IUnknownExact* targetRtv, UINT dstW, UINT dstH, UINT rotMode, int sliceMode = 0) {
+        if (!targetRtv || !m_shadowSrv || !EnsureBlitShaders()) return;
+        IUnknownExact* ps = nullptr;
+        const bool use270 = (rotMode == DXGI_MODE_ROTATION_ROTATE270);
+        const bool use90  = (rotMode == DXGI_MODE_ROTATION_ROTATE90);
+        if (sliceMode == 1) ps = use270 ? m_sliceShaders.psLeft270 : (use90 ? m_sliceShaders.psLeft90 : m_sliceShaders.psLeft0);
+        else if (sliceMode == 2) ps = m_sliceShaders.psRight0;
+        else ps = use270 ? m_rotPS270 : m_rotPS90;
+        if (!ps) return;
 
         void** cvt = GetVTable(m_ctx);
         if (m_resolveTex && m_shadowTex && m_origDesc.SampleDesc.Count > 1) {
@@ -1935,20 +2544,23 @@ private:
         IUnknownExact* oldSrv = nullptr; ((PFN_D3D11PSGetSRV)cvt[73])(m_ctx, 0, 1, &oldSrv);
 
         ((PFN_D3D11OMSetRenderTargets)cvt[33])(m_ctx, 1, &targetRtv, nullptr);
+        D3D11_VIEWPORT vp = {};
+        bool needsClear = false;
+        ComputeCabinetViewport(dstW, dstH, sliceMode, rotMode, vp, needsClear);
+        if (needsClear) {
+            float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            ((PFN_D3D11ClearRTV)cvt[50])(m_ctx, targetRtv, black);
+        }
         float blendZero[4] = { 0, 0, 0, 0 };
         ((PFN_D3D11OMSetBlendState)cvt[35])(m_ctx, nullptr, blendZero, 0xFFFFFFFFu);
         ((PFN_D3D11OMSetDepthStencilState)cvt[36])(m_ctx, nullptr, 0);
         ((PFN_D3D11RSSetState)cvt[43])(m_ctx, nullptr);
-        D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)dstW, (float)dstH, 0.0f, 1.0f };
         ((PFN_D3D11RSSetViewports)cvt[44])(m_ctx, 1, &vp);
         ((PFN_D3D11RSSetScissorRects)cvt[45])(m_ctx, 0, nullptr);
         ((PFN_D3D11IASetInputLayout)cvt[17])(m_ctx, nullptr);
         ((PFN_D3D11IASetPrimitiveTopology)cvt[24])(m_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ((PFN_D3D11VSSetShader)cvt[11])(m_ctx, m_rotVS, nullptr, 0);
-        // The launcher derives flip180 from this same orientation. Applying
-        // that flag a second time made both mount directions use PSMain270.
-        const bool use270 = (rotMode == DXGI_MODE_ROTATION_ROTATE270);
-        ((PFN_D3D11PSSetShader)cvt[9])(m_ctx, use270 ? m_rotPS270 : m_rotPS90, nullptr, 0);
+        ((PFN_D3D11PSSetShader)cvt[9])(m_ctx, ps, nullptr, 0);
         ((PFN_D3D11GSSetShader)cvt[23])(m_ctx, nullptr, nullptr, 0);
         ((PFN_D3D11HSSetShader)cvt[60])(m_ctx, nullptr, nullptr, 0);
         ((PFN_D3D11DSSetShader)cvt[64])(m_ctx, nullptr, nullptr, 0);
@@ -1989,9 +2601,19 @@ private:
 
         EnsureRenderThreadMmcss();
 
-        // Check Singularity Portal lifecycle cleanly on RenderThread
+        // Check Singularity Portal & Dual-Screen 2P Portal lifecycle cleanly on RenderThread
         MaybeLaunchSingularityPortal();
         MaybeFinalizeSingularitySwapChain();
+        if (g_dualPlan.dualScreen) {
+            MaybeLaunchDualSecondPortal();
+            MaybeFinalizeDualSecondSwapChain();
+            if (m_secondActive && m_secondSc && m_secondRtv) {
+                EnterCriticalSection(&m_lock);
+                BlitRotatedToRtv(m_secondRtv, m_secondParams->portalW, m_secondParams->portalH, DXGI_MODE_ROTATION_IDENTITY, 2);
+                LeaveCriticalSection(&m_lock);
+                m_secondSc->Present(0, m_secondTearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
+            }
+        }
 
         LARGE_INTEGER tStart;
         QueryPerformanceCounter(&tStart);
@@ -2017,7 +2639,7 @@ private:
             // === PROJECT SINGULARITY HOT PATH: rot=1 HARDWARE INDEPENDENT FLIP ===
             EnterCriticalSection(&m_lock);
             m_metrics.begin(m_ctx,m_frameCount+1,g_cfg.debugStats);
-            BlitRotatedToRtv(m_portalRtv, m_portalParams->portalW, m_portalParams->portalH, m_portalOrigRot);
+            BlitRotatedToRtv(m_portalRtv, m_portalParams->portalW, m_portalParams->portalH, m_portalOrigRot, g_dualPlan.dualScreen ? 1 : 0);
             m_metrics.end(m_ctx);
             rotationDone=AmeNowQpc();
             ((PFN_D3D11Flush)GetVTable(m_ctx)[111])(m_ctx);
@@ -2179,14 +2801,20 @@ private:
             // === PRE-SINGULARITY BOOT / FALLBACK PATH ===
             EnterCriticalSection(&m_lock);
             if (m_shadowTex && m_ctx) {
-                IUnknownExact* realBack = nullptr;
-                if (SUCCEEDED(m_real->GetBuffer(0, IID_ID3D11Texture2D, (void**)&realBack)) && realBack) {
-                    if (m_origDesc.SampleDesc.Count > 1) {
-                        ((PFN_D3D11ResolveSubresource)GetVTable(m_ctx)[57])(m_ctx, realBack, 0, m_shadowTex, 0, m_realFormat);
-                    } else {
-                        ((PFN_D3D11CopyResource)GetVTable(m_ctx)[47])(m_ctx, realBack, m_shadowTex);
+                if (g_dualPlan.dualScreen && g_dualCanvasLocked) {
+                    EnsureDualMon1BackbufferMatchesClient();
+                    if (!m_cachedBackRtv) RebuildCachedBackRtv();
+                    if (m_cachedBackRtv) BlitRotatedToRtv(m_cachedBackRtv, m_swapW, m_swapH, DXGI_MODE_ROTATION_IDENTITY, 1);
+                } else {
+                    IUnknownExact* realBack = nullptr;
+                    if (SUCCEEDED(m_real->GetBuffer(0, IID_ID3D11Texture2D, (void**)&realBack)) && realBack) {
+                        if (m_origDesc.SampleDesc.Count > 1) {
+                            ((PFN_D3D11ResolveSubresource)GetVTable(m_ctx)[57])(m_ctx, realBack, 0, m_shadowTex, 0, m_realFormat);
+                        } else {
+                            ((PFN_D3D11CopyResource)GetVTable(m_ctx)[47])(m_ctx, realBack, m_shadowTex);
+                        }
+                        realBack->Release();
                     }
-                    realBack->Release();
                 }
             }
             LeaveCriticalSection(&m_lock);
@@ -2430,6 +3058,7 @@ private:
     IUnknownExact*      m_rotVS;
     IUnknownExact*      m_rotPS90;
     IUnknownExact*      m_rotPS270;
+    SliceShaderBank     m_sliceShaders = {};
     UINT                m_swapW;
     UINT                m_swapH;
     DXGI_SWAP_CHAIN_DESC m_origDesc;
@@ -2456,6 +3085,15 @@ private:
     UINT                m_portalOrigRot;
     UINT                m_portalBadStreak;
     UINT64              m_lastPortalErrLogMs;
+
+    // Dual-Screen 2P Secondary Portal state
+    DualSecondThreadParams* m_secondParams = nullptr;
+    HANDLE                  m_secondThread = nullptr;
+    IDXGISwapChain1*        m_secondSc = nullptr;
+    IUnknownExact*          m_secondRtv = nullptr;
+    bool                    m_secondActive = false;
+    bool                    m_secondTearing = false;
+    bool                    m_secondLaunched = false;
 
     UINT    m_kmtAdapter;
     UINT    m_kmtVidPn;
@@ -2616,6 +3254,14 @@ static HRESULT CreateUpgradedFlipSwapChain(
     IUnknownExact* d3dCtx = nullptr;
     ((PFN_D3D11GetImmediateContext)GetVTable(d3dDev)[40])(d3dDev, &d3dCtx);
 
+    if (g_dualPlan.dualScreen && hWnd) {
+        InstallUnityShield(hWnd);
+    }
+    if (g_dualPlan.offscreen && hWnd) {
+        SetWindowPos(hWnd, nullptr, g_dualPlan.mon1Rect.left, g_dualPlan.mon1Rect.top, 0, 0,
+                     SWP_NOSIZE | SWP_NOACTIVATE | 0x0004u /* SWP_NOZORDER */);
+    }
+
     D3D11_TEXTURE2D_DESC td = {};
     td.Width = actual.Width; td.Height = actual.Height; td.MipLevels = 1; td.ArraySize = 1;
     td.Format = (origDesc.BufferDesc.Format != DXGI_FORMAT_UNKNOWN) ? origDesc.BufferDesc.Format : actual.Format;
@@ -2651,6 +3297,7 @@ static HRESULT CreateUpgradedFlipSwapChain(
     savedOrig.BufferDesc.Height = actual.Height;
     savedOrig.BufferDesc.Format = td.Format;
     savedOrig.OutputWindow      = hWnd;
+    g_dualCanvasLocked = 0;
 
     auto* wrapper = new ShadowFlipSwapChain(
         realSc, d3dDev, d3dCtx, shadowTex, resolveTex, shadowSrv,
@@ -2888,6 +3535,11 @@ static void WINAPI OnDllNotification(DWORD reason, const void* data, void* ctx) 
     }
 }
 
+extern "C" void WINAPI ExoskeletonLockDualCanvas(LONG lock) {
+    if (!g_dualPlan.dualScreen) return;
+    __atomic_store_n(&g_dualCanvasLocked, lock ? 1 : 0, __ATOMIC_RELEASE);
+}
+
 extern "C" void WINAPI ExoskeletonSetBootHold(LONG hold) {
     LONG next = hold ? 1 : 0;
     LONG prev = __sync_lock_test_and_set(&g_exoBootHold, next);
@@ -2927,6 +3579,7 @@ extern "C" BOOL WINAPI ExoskeletonQueryState(ExoskeletonState* outState, UINT32 
         if (__atomic_load_n(&g_exoAudioExclActiveCount,__ATOMIC_ACQUIRE)>0) f |= EXO_FLAG_AUDIO_EXCL_LOCKED;
         if (g_rtBoostApplied)                     f |= EXO_FLAG_RT_BOOST;
         if (g_exoTearingActive)                   f |= EXO_FLAG_TEARING_ACTIVE;
+        if (g_exoDualScreenActive)                f |= EXO_FLAG_DUAL_SCREEN;
     }
     outState->flags               = f;
     outState->pacer_mode          = (UINT32)g_cfg.pacer;

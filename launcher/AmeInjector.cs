@@ -173,7 +173,7 @@ namespace AmeLauncher
                 ["AME_ASSETS_DIR"] = LauncherPaths.AssetsDir,
                 ["AME_CONFIG_PATH"] = LauncherPaths.ConfigPath,
                 ["AME_DIRECT_PLAY"] = "1",
-                ["AME_SESSION_NOTE_CLOCK"] = (cfg.Display.Pacer=="vblank" || cfg.Display.Singularity) && cfg.Display.Height>cfg.Display.Width &&
+                ["AME_SESSION_NOTE_CLOCK"] = (cfg.Display.Pacer=="vblank" || cfg.Display.Singularity) && (cfg.Display.Height>cfg.Display.Width || (cfg.Display.DualSide && cfg.Display.SelfHealH>cfg.Display.SelfHealW)) &&
                     (cfg.Display.SelfHealHz==59 || cfg.Display.SelfHealHz==60) ? "60" : "off",
                 ["AME_SESSION_CALIBRATION"] = calibration,
                 ["AME_SESSION_SOUND"] = cfg.Audio.SessionFormat(topo),

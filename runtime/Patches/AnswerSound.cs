@@ -27,9 +27,9 @@ namespace AmeRuntime.Patches
         private static bool _on;
         private static double _pendingDelay = -1;
         private static readonly HashSet<CriAtomExPlayer> Delayed = new HashSet<CriAtomExPlayer>();
-        private static readonly double[] LastSent = new double[Monitors];
-        private static double _frameMs, _procMs, _delaySum;
-        private static int _sent, _merged, _late;
+        [PerSide] private static double[] LastSent = new double[Monitors];
+        [PerSide] private static double _frameMs, _procMs, _delaySum;
+        [PerSide] private static int _sent, _merged, _late;
 
         internal static void Install(Harmony h)
         {

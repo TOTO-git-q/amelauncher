@@ -49,6 +49,10 @@ namespace AmeHud
             if (resultStart != null)
                 harmony.Patch(resultStart, postfix: new HarmonyMethod(typeof(TimingDisplayController), nameof(AfterResultSetStartData)));
 
+            var resultRelease = AccessTools.Method(typeof(Process.ResultProcess), "OnRelease");
+            if (resultRelease != null)
+                harmony.Patch(resultRelease, prefix: new HarmonyMethod(typeof(TimingDisplayController), nameof(BeforeResultProcessRelease)));
+
             if (judgements != null)
                 host.Own(judgements.OnNoteJudged(OnNoteJudged));
         }
@@ -66,6 +70,24 @@ namespace AmeHud
         }
 
         internal static void HideResults() => ResultPanel.HideAll();
+
+        internal static void HideInactiveResults() => ResultPanel.HideInactive();
+
+        private static readonly AccessTools.FieldRef<Process.ResultProcess, ResultMonitor[]> ResultMonitorsRef =
+            AccessTools.FieldRefAccess<Process.ResultProcess, ResultMonitor[]>("_monitors");
+
+        private static void BeforeResultProcessRelease(Process.ResultProcess __instance)
+        {
+            try
+            {
+                var monitors = __instance != null && ResultMonitorsRef != null ? ResultMonitorsRef(__instance) : null;
+                if (monitors == null) return;
+                for (int i = 0; i < monitors.Length; i++)
+                    if (monitors[i] != null && ResultPanel.IsAttachedTo(i, monitors[i].gameObject))
+                        ResultPanel.HideFor(i);
+            }
+            catch { }
+        }
 
         internal static void Shutdown()
         {
@@ -100,8 +122,10 @@ namespace AmeHud
         {
             try
             {
-                ResultPanel.HideAll();
                 if (monIndex < 0 || monIndex >= OffsetStats.Live.Length) return;
+                var ud = MAI2.Util.Singleton<UserDataManager>.Instance?.GetUserData(monIndex);
+                if (ud != null && !ud.IsEntry) return;
+                ResultPanel.HideFor(monIndex);
                 OffsetBar.DestroyFor(monIndex);
                 LastClearedFrame[monIndex] = -1;
                 var stats = new OffsetStats();
@@ -338,22 +362,37 @@ namespace AmeHud
             private float _t;
             private bool _loggedVisible;
 
+            private int _monitor = -1;
+
             internal static bool IsAttachedTo(int monitor, GameObject owner) =>
                 monitor >= 0 && monitor < Current.Length && Current[monitor] != null && Current[monitor]._owner == owner;
 
-            internal static void HideAll()
+            internal static void HideFor(int monitor)
+            {
+                if (monitor < 0 || monitor >= Current.Length) return;
+                var panel = Current[monitor];
+                if (panel != null)
+                {
+                    panel.RestoreFastLate();
+                    panel.gameObject.SetActive(false);
+                    Destroy(panel.gameObject);
+                }
+                Current[monitor] = null;
+            }
+
+            internal static void HideInactive()
             {
                 for (int i = 0; i < Current.Length; i++)
                 {
-                    var panel = Current[i];
-                    if (panel != null)
-                    {
-                        panel.RestoreFastLate();
-                        panel.gameObject.SetActive(false);
-                        Destroy(panel.gameObject);
-                    }
-                    Current[i] = null;
+                    var p = Current[i];
+                    if (p != null && (p._owner == null || !p._owner.activeInHierarchy))
+                        HideFor(i);
                 }
+            }
+
+            internal static void HideAll()
+            {
+                for (int i = 0; i < Current.Length; i++) HideFor(i);
             }
 
             internal static void Show(ResultMonitor owner, int monitor, OffsetStats stats)
@@ -418,6 +457,7 @@ namespace AmeHud
                 }
 
                 var panel = go.AddComponent<ResultPanel>();
+                panel._monitor = monitor;
                 panel._owner = owner.gameObject;
                 panel._panelRect = rt;
                 panel._group = go.AddComponent<CanvasGroup>();
@@ -510,6 +550,8 @@ namespace AmeHud
 
             private void OnDestroy()
             {
+                if (_monitor >= 0 && _monitor < Current.Length && Current[_monitor] == this)
+                    Current[_monitor] = null;
                 RestoreFastLate();
                 if (_texture != null) Destroy(_texture);
             }

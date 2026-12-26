@@ -27,10 +27,10 @@ namespace AmeRuntime.Patches
     /// </summary>
     internal static class ScoreAndNetwork
     {
-        private static readonly ResultUploads Uploads = new ResultUploads();
+        [PerSide(Credit = true)] private static ResultUploads Uploads = new ResultUploads();
         private static MethodInfo _resumeUpload;
         private static ScoreLedger _ledger;
-        private static bool _carried;
+        [PerSide(Credit = true)] private static bool _carried;
 
         internal static void Install(Harmony h)
         {

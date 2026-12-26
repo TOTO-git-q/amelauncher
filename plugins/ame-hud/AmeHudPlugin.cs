@@ -66,7 +66,7 @@ namespace AmeHud
         {
             if (change == VisitChange.Released && visit.Phase == Phase.Result)
             {
-                TimingDisplayController.HideResults();
+                TimingDisplayController.HideInactiveResults();
                 return;
             }
             if (change != VisitChange.Ready) return;

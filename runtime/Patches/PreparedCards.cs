@@ -26,8 +26,9 @@ namespace AmeRuntime.Patches
 
         internal static void Install(Harmony h)
         {
-            if (!StartupLoad.Supported || Environment.GetEnvironmentVariable("AME_DIRECT_PLAY")!="1" ||
-                Environment.GetEnvironmentVariable("AME_SESSION_NOTE_CLOCK")!="60") return;
+            bool dual = AmeRuntimeConfig.Current.Display.DualSide;
+            if (!StartupLoad.Supported || (!dual && (Environment.GetEnvironmentVariable("AME_DIRECT_PLAY")!="1" ||
+                Environment.GetEnvironmentVariable("AME_SESSION_NOTE_CLOCK")!="60"))) return;
             _source=AccessTools.Field(typeof(DaisyChainList),"_originalChainObject");
             _decoration=AccessTools.Field(typeof(DaisyChainList),"_originalSeparateChainObject");
             if (_source?.FieldType!=typeof(ChainObject) || _decoration?.FieldType!=typeof(SeparateBaseChainObject)) return;
@@ -87,7 +88,9 @@ namespace AmeRuntime.Patches
 
         internal static IEnumerable Prepare(GameObject prefab)
         {
-            if (!_enabled || prefab==null || !MemoryMaintenance.CanPrefetch) yield break;
+            // Two players: the dual pool already owns these templates and their standby root. Adding them again threw
+            // (duplicate key), and ScreenAssets answered by dropping the whole selection prefetch after every track.
+            if (!_enabled || prefab==null || !MemoryMaintenance.CanPrefetch || DualTemplates.Count>0) yield break;
             var sources=new List<ChainObject>();
             var counts=new Dictionary<int,int>();
             void Add(ChainObject source,int count)
@@ -155,6 +158,55 @@ namespace AmeRuntime.Patches
                     }
                     else settle=cost>2000?2:0;
                 }
+            }
+        }
+
+        private static readonly List<ChainObject> DualTemplates = new List<ChainObject>();
+        private static int _dualTemplateCursor;
+
+        internal static void BeginDualPool(GameObject prefab)
+        {
+            if (!_enabled || prefab == null) return;
+            DualTemplates.Clear();
+            void AddTemplate(ChainObject src)
+            {
+                if (src == null || src.gameObject.scene.IsValid() || src.transform.IsChildOf(prefab.transform)) return;
+                int id = src.GetInstanceID();
+                if (!Slots.ContainsKey(id)) Slots.Add(id, new Queue<ChainObject>(32));
+                if (!DualTemplates.Contains(src)) DualTemplates.Add(src);
+            }
+            foreach (var list in prefab.GetComponentsInChildren<DaisyChainList>(true))
+            {
+                if (!(list is Monitor.MusicSelect.ChainList.MenuChainList ||
+                      list is Monitor.MusicSelect.ChainList.GenreSelectChainList ||
+                      list is Monitor.MusicSelect.ChainList.MusicSelectDaisyChainList)) continue;
+                AddTemplate(_source.GetValue(list) as ChainObject);
+                AddTemplate(_decoration.GetValue(list) as SeparateBaseChainObject);
+            }
+            if (DualTemplates.Count == 0) return;
+            if (_staging == null)
+            {
+                _staging = new GameObject("AmeRuntime.StandbyCards");
+                _staging.SetActive(false);
+                Object.DontDestroyOnLoad(_staging);
+            }
+        }
+
+        // Gently stocks up to 28 cards per template across calm non-song frames (enough for two back-to-back song-select opens).
+        internal static void StepDualPool()
+        {
+            if (!_enabled || DualTemplates.Count == 0 || _staging == null || Time.unscaledDeltaTime > 0.020f) return;
+            for (int n = 0; n < DualTemplates.Count; n++)
+            {
+                var tpl = DualTemplates[_dualTemplateCursor++ % DualTemplates.Count];
+                if (tpl == null) continue;
+                int id = tpl.GetInstanceID();
+                if (!Slots.TryGetValue(id, out var q)) { q = new Queue<ChainObject>(32); Slots[id] = q; }
+                if (q.Count >= 28) continue;
+                var item = Object.Instantiate(tpl, _staging.transform);
+                q.Enqueue(item);
+                ++_made;
+                return;
             }
         }
 

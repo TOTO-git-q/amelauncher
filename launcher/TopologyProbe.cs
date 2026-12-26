@@ -100,6 +100,23 @@ namespace AmeLauncher
                 ?? topo.Monitors.FirstOrDefault(m=>m.Primary) ?? topo.Monitors.FirstOrDefault();
         }
 
+        public static MonitorInfoDto PickSecond(AmeDisplay d, TopologySnapshotDto topo, MonitorInfoDto primary)
+        {
+            if (!d.DualSide || topo?.Monitors == null || primary == null) return null;
+            string wanted = (d.SecondDisplay ?? "").Trim();
+            if (string.Equals(wanted, "same", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(wanted, "none", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(wanted, "single", StringComparison.OrdinalIgnoreCase)) return null;
+            var others = topo.Monitors.Where(m => !string.Equals(m.DeviceName, primary.DeviceName, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (others.Count == 0) return null;
+            if (!string.IsNullOrEmpty(wanted))
+                return others.FirstOrDefault(m => string.Equals(m.DeviceName, wanted, StringComparison.OrdinalIgnoreCase));
+            if (d.SecondMonitorIndex > 0)
+                return others.FirstOrDefault(m => m.Index == d.SecondMonitorIndex);
+            return others.FirstOrDefault(m => m.IsPortrait)
+                ?? others.OrderByDescending(m => (long)m.Width * m.Height).FirstOrDefault();
+        }
+
         /// <summary>The screen "automatic" stands for: a portrait one, else a second one, else the only one.</summary>
         internal static MonitorInfoDto Best(TopologySnapshotDto topo) =>
             topo?.Monitors.FirstOrDefault(m=>m.IsPortrait) ?? topo?.Monitors.FirstOrDefault(m=>!m.Primary) ?? topo?.Monitors.FirstOrDefault();
@@ -158,10 +175,36 @@ namespace AmeLauncher
             }
             d.TargetDisplay=monitor.DeviceName;
             d.MonitorIndex=monitor.Index;
-            d.Width=d.SelfHealW=monitor.Width;
-            d.Height=d.SelfHealH=monitor.Height;
+            d.SelfHealW=monitor.Width;
+            d.SelfHealH=monitor.Height;
             d.SelfHealOrient=monitor.Orientation;
             d.SelfHealHz=Math.Max(1,monitor.Hz);
+            if (d.DualSide)
+            {
+                var second = PickSecond(d, topo, monitor);
+                if (second != null)
+                {
+                    d.SecondDisplay = second.DeviceName;
+                    d.SecondMonitorIndex = second.Index;
+                    int maxW = Math.Min(2160, Math.Max(720, monitor.Width));
+                    int maxH = Math.Min(1920, Math.Max(640, monitor.Height));
+                    if ((long)maxW * 8 <= (long)maxH * 9)
+                    {
+                        d.Width = (maxW / 2) * 2;
+                        d.Height = ((d.Width * 8 + 4) / 9) & ~1;
+                    }
+                    else
+                    {
+                        d.Height = maxH & ~1;
+                        d.Width = 2 * ((d.Height * 9 + 8) / 16);
+                    }
+                    return $"-screen-fullscreen 0 -monitor {monitor.Index} -popupwindow -screen-width {d.Width} -screen-height {d.Height}";
+                }
+                d.SecondDisplay = "same";
+                d.SecondMonitorIndex = 0;
+            }
+            d.Width=monitor.Width;
+            d.Height=monitor.Height;
             return $"-screen-fullscreen 0 -monitor {monitor.Index} -popupwindow -screen-width {d.Width} -screen-height {d.Height}";
         }
 

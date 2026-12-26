@@ -43,7 +43,7 @@ namespace AmeRuntime.Patches
         internal static void Install(Harmony h)
         {
             var cfg = AmeRuntimeConfig.Current;
-            _singlePlayer = cfg.Display.SinglePlayer;
+            _singlePlayer = cfg.Display.SinglePlayer && !cfg.Display.DualSide;
 
             if (_singlePlayer)
             {

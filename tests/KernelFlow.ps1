@@ -34,7 +34,7 @@ try {
     $env:AME_CHECK_DISPLAY=$CheckDisplay
     & "$work\flow.exe"
     if ($LASTEXITCODE) { throw "KernelFlow.cpp assertion failed at line $LASTEXITCODE" }
-    'PASS 64/96/256 ABI, screen restoration ownership, clock discontinuities, audio ring, two clients, 16 disconnects under blocked scanner, separate button/touch reads, stop timeout and restart'
+    'PASS 64/96/256 ABI, screen restoration ownership, clock discontinuities, audio ring, two clients, 16 disconnects under blocked scanner, separate button/touch reads, stop timeout and restart, two controllers for two players'
     if($CheckDisplay){'PASS selected monitor identity stable'}
     if($SilentEndpoint){'PASS silent shared output after simulated invalidation of a private stream'}
 } finally {

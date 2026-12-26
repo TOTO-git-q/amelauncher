@@ -11,11 +11,13 @@ namespace AmeRuntime.Patches
     // at the visual arithmetic, never at a timing getter or a judge method.
     internal static class NoteMotion
     {
-        private static bool _observed, _enabled, _playing;
-        private static VisualStepClock _clock;
-        private static int _samples, _resets, _heads, _touch, _stars, _patched, _adjusted, _unmatched;
-        private static double _sourceTotal, _visualTotal, _maxChange;
-        private static readonly int[] SourceError=new int[251], VisualError=new int[251];
+        private static bool _observed, _enabled;
+        private static int _patched;
+        [PerSide] private static bool _playing;
+        [PerSide] private static VisualStepClock _clock;
+        [PerSide] private static int _samples, _resets, _heads, _touch, _stars, _adjusted, _unmatched;
+        [PerSide] private static double _sourceTotal, _visualTotal, _maxChange;
+        [PerSide] private static int[] SourceError=new int[251], VisualError=new int[251];
 
         internal static void Install(Harmony h)
         {
